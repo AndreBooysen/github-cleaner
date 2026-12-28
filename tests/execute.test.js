@@ -1,0 +1,94 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { executeClean } from "../lib/execute.js";
+
+const OPTS = { minDelay: 0, retryDelays: [0, 0] };
+
+function err(status, msg = "") {
+  const e = new Error(`GitHub ${status}: ${msg}`);
+  e.status = status;
+  return e;
+}
+
+function fakeClient(script = {}) {
+  const calls = [];
+  return {
+    calls,
+    async request(path, { method = "GET" } = {}) {
+      const entry = `${method} ${path}`;
+      calls.push(entry);
+      const rule = script[path];
+      if (rule) {
+        const nth = calls.filter((c) => c === entry).length;
+        const behavior = typeof rule === "function" ? rule(nth) : rule;
+        if (behavior) throw err(behavior.status, behavior.msg);
+      }
+    },
+  };
+}
+
+const rel = (id, tag) => ({ kind: "release", repo: "u/repo", id, tag, label: tag ?? String(id) });
+
+test("release success is followed by deleting its tag ref", async () => {
+  const c = fakeClient();
+  const s = await executeClean(c, [rel(1, "v1")], OPTS);
+  assert.deepEqual(c.calls, [
+    "DELETE /repos/u/repo/releases/1",
+    "DELETE /repos/u/repo/git/refs/tags/v1",
+  ]);
+  assert.equal(s.deleted, 1);
+});
+
+test("failed release deletes no tag and the run continues", async () => {
+  const c = fakeClient({
+    "/repos/u/repo/releases/1": { status: 422, msg: "boom" },
+  });
+  const s = await executeClean(c, [rel(1, "v1"), rel(2, "v2")], OPTS);
+  assert.equal(s.deleted, 1);
+  assert.equal(s.failed.length, 1);
+  assert.ok(!c.calls.some((x) => x.includes("tags/v1")), "no tag for failed release");
+  assert.ok(c.calls.some((x) => x.includes("tags/v2")), "tag of successful release still deleted");
+});
+
+test("draft release (no tag) triggers no tag call", async () => {
+  const c = fakeClient();
+  await executeClean(c, [rel(1, null)], OPTS);
+  assert.ok(!c.calls.some((x) => x.includes("git/refs")));
+});
+
+test("package version GitHub refuses (>5000 downloads) is skipped, run continues", async () => {
+  const c = fakeClient({
+    "/user/packages/npm/pkg/versions/9": { status: 403, msg: "version has more than 5000 downloads" },
+  });
+  const pkg = { kind: "package", type: "npm", name: "pkg", org: null, versionId: 9, label: "pkg" };
+  const s = await executeClean(c, [pkg, rel(2, "v2")], OPTS);
+  assert.equal(s.skipped.length, 1);
+  assert.equal(s.failed.length, 0);
+  assert.ok(c.calls.some((x) => x.includes("releases/2")), "next action still ran");
+});
+
+test("429 is retried and then succeeds", async () => {
+  const c = fakeClient({
+    "/repos/u/repo/releases/1": (n) => (n === 1 ? { status: 429, msg: "rate limit" } : null),
+  });
+  const s = await executeClean(c, [rel(1, "v1")], OPTS);
+  assert.equal(s.deleted, 1);
+  assert.equal(s.failed.length, 0);
+  assert.equal(c.calls.filter((x) => x.includes("releases/1")).length, 2);
+});
+
+test("duplicate tag refs are deleted only once", async () => {
+  const c = fakeClient();
+  await executeClean(c, [rel(1, "dup"), rel(2, "dup")], OPTS);
+  assert.equal(c.calls.filter((x) => x.includes("tags/dup")).length, 1);
+});
+
+test("log callback receives one audit entry per outcome", async () => {
+  const c = fakeClient({
+    "/repos/u/repo/releases/2": { status: 422, msg: "boom" },
+  });
+  const entries = [];
+  await executeClean(c, [rel(1, "v1"), rel(2, "v2")], OPTS, { log: (e) => entries.push(e) });
+  assert.equal(entries.length, 3); // release 1, tag v1, release 2
+  assert.deepEqual(entries.map((e) => e.status), ["deleted", "deleted", "failed"]);
+});
