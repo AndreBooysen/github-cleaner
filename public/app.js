@@ -194,7 +194,7 @@ function repoSection(repo) {
   return `<details>
     <summary>${esc(repo.fullName)} ${repo.private ? "" : "· public"}
       <span class="muted">— ${releases.length} releases (${humanBytes(relBytes)})
-      · ${runs.length} runs · ${artifacts.length} artifacts (${humanBytes(artBytes)})
+      · ${runs.length} runs · ${repo.artifacts.length} artifacts (${humanBytes(artBytes)})
       · ${caches.length} caches (${humanBytes(cacheBytes)})</span></summary>
     ${errs}
     <h4 style="margin:10px 0 0">Releases <span class="muted">— ${countStats(releases)} (assets are free, tidy-up only)</span></h4>
