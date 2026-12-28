@@ -1,0 +1,135 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { selectDeletions } from "../lib/clean.js";
+
+function mkScan({ releases = [], runs = [], artifacts = [], caches = [], packages = [] } = {}) {
+  return {
+    accounts: [
+      {
+        login: "u",
+        org: false,
+        repos: releases.length || runs.length || artifacts.length || caches.length
+          ? [{ fullName: "u/repo", releases, workflowRuns: runs, artifacts, caches }]
+          : [],
+        packages,
+      },
+    ],
+  };
+}
+
+test("keeps latest N releases, deletes older ones with their tags", () => {
+  const scan = mkScan({
+    releases: [
+      { id: 5, tag: "t5", name: "v5" },
+      { id: 4, tag: "t4", name: "v4" },
+      { id: 3, tag: "t3", name: "v3" },
+      { id: 2, tag: "t2", name: "v2" },
+      { id: 1, tag: "t1", name: "v1" },
+    ],
+  });
+  const actions = selectDeletions(scan, { releases: 3 });
+  assert.deepEqual(
+    actions.map((a) => [a.kind, a.id, a.tag, a.repo]),
+    [
+      ["release", 2, "t2", "u/repo"],
+      ["release", 1, "t1", "u/repo"],
+    ],
+  );
+});
+
+test("never selects a tag referenced by a kept release", () => {
+  const scan = mkScan({
+    releases: [
+      { id: 3, tag: "shared", name: "v3" },
+      { id: 2, tag: "t2", name: "v2" },
+      { id: 1, tag: "shared", name: "v1" },
+    ],
+  });
+  const actions = selectDeletions(scan, { releases: 2 });
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].id, 1);
+  assert.equal(actions[0].tag, null, "tag shared with kept release must not be deleted");
+});
+
+test("keeps latest N workflow runs per workflow name", () => {
+  const scan = mkScan({
+    runs: [
+      { id: 4, name: "CI" },
+      { id: 3, name: "CI" },
+      { id: 2, name: "CI" },
+      { id: 1, name: "CI" },
+      { id: 8, name: "Deploy" },
+      { id: 7, name: "Deploy" },
+      { id: 6, name: "Deploy" },
+      { id: 5, name: "Deploy" },
+    ],
+  });
+  const actions = selectDeletions(scan, { runs: 3 });
+  assert.deepEqual(
+    actions.map((a) => [a.kind, a.id]).sort(),
+    [["run", 1], ["run", 5]],
+  );
+});
+
+test("deletes all caches when enabled, none when disabled", () => {
+  const scan = mkScan({ caches: [{ id: 1 }, { id: 2 }] });
+  assert.equal(selectDeletions(scan, { caches: true }).length, 2);
+  assert.equal(selectDeletions(scan, { caches: false }).length, 0);
+});
+
+test("keeps latest N package versions per package", () => {
+  const scan = mkScan({
+    packages: [
+      {
+        name: "pkg",
+        type: "npm",
+        org: null,
+        versions: [
+          { id: 4, version: "1.3" },
+          { id: 3, version: "1.2" },
+          { id: 2, version: "1.1" },
+          { id: 1, version: "1.0" },
+        ],
+      },
+    ],
+  });
+  const actions = selectDeletions(scan, { packages: 3 });
+  assert.deepEqual(actions, [
+    { kind: "package", type: "npm", name: "pkg", org: null, versionId: 1, label: "pkg@1.0" },
+  ]);
+});
+
+test("keeps whole artifact sets of latest N runs, never splits a set", () => {
+  const scan = mkScan({
+    artifacts: [
+      { id: 11, runId: 100, runName: "r3", name: "a11" },
+      { id: 10, runId: 90, runName: "r2", name: "a10" },
+      { id: 9, runId: 90, runName: "r2", name: "a9" },
+      { id: 8, runId: 80, runName: "r1", name: "a8" },
+      { id: 7, runId: 80, runName: "r1", name: "a7" },
+      { id: 6, runId: 80, runName: "r1", name: "a6" },
+    ],
+  });
+  const actions = selectDeletions(scan, { artifacts: 2 });
+  assert.deepEqual(actions.map((a) => a.id), [8, 7, 6], "oldest run's whole set goes");
+});
+
+test("zero/false disables a category", () => {
+  const scan = mkScan({
+    releases: [{ id: 2, tag: "b" }, { id: 1, tag: "a" }],
+    runs: [{ id: 1, name: "CI" }],
+  });
+  assert.equal(selectDeletions(scan, { releases: 0, runs: 0 }).length, 0);
+});
+
+test("two deleted releases sharing one tag both carry it (executor dedupes)", () => {
+  const scan = mkScan({
+    releases: [
+      { id: 3, tag: "t3", name: "v3" },
+      { id: 2, tag: "dup", name: "v2" },
+      { id: 1, tag: "dup", name: "v1" },
+    ],
+  });
+  const actions = selectDeletions(scan, { releases: 1 });
+  assert.deepEqual(actions.map((a) => a.tag), ["dup", "dup"]);
+});
