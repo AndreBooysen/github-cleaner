@@ -62,22 +62,22 @@
 
 **Interfaces:**
 - `POST /api/clean` accepts the current `{ actions, liftCap }` plus optional boolean `confirmEach`, then streams NDJSON events:
-  - `{ type: "phase", jobId, phase: "rechecking", message }`
+  - `{ type: "phase", jobId, phase: "rechecking"|"ready", message, totalUnits? }`
   - `{ type: "confirmation", jobId, unitId, index, total, kind, repo, label, itemLabels }`
   - `{ type: "progress", jobId, done, total, label, outcomes }`
   - `{ type: "paused"|"stopping", jobId, message }`
   - `{ type: "fatal", jobId, error }`
-  - `{ type: "summary", jobId, completed, skipped, failed, rejected, stopped }`
+  - `{ type: "summary", jobId, completed, totalUnits, deleted, skipped, failed, rejected, unitResults, notStarted, stopped }`
 - `POST /api/clean/control` accepts same-origin JSON `{ jobId, command, unitId? }`, where command is `pause`, `resume`, `stop`, `confirm`, or `skip`. It responds with JSON success/error and only controls the matching active session.
 - The server creates a fresh unpredictable job ID, permits only one active clean, and never accepts client-provided replacement action objects through the control endpoint.
 - A `confirm` or `skip` decision must match the one unit currently awaiting confirmation; duplicate, stale, or out-of-order decisions are rejected.
 
-- [ ] **Step 1: Write failing API tests** for the recheck phase arriving before scan completion; cap rejection yielding no progress/deletion; confirmed unit executing only after `confirm`; `skip` making no delete; `stop` during recheck preventing all deletes; pause/resume holding before the next unit; cross-origin and stale/wrong-unit controls being rejected; stream disconnect stopping later units.
-- [ ] **Step 2: Run** `node --test tests/api.test.js`; verify the new tests fail against the current endpoint.
-- [ ] **Step 3: Implement** an active clean-session state machine in `index.js`; send headers and a “Rechecking current GitHub state — no deletions yet” phase before the fresh scan; group only server-confirmed actions; await unit decisions and pause/resume; finish or stop with an explicit summary.
-- [ ] **Step 4: Preserve** the existing cap, same-origin JSON checks, action-shape validation, server revalidation, audit fail-closed behavior, and single-clean lock.
-- [ ] **Step 5: Run** `node --test tests/api.test.js tests/execute.test.js tests/select.test.js`; expect all tests PASS using fake scan/client dependencies only.
-- [ ] **Step 6: Commit** as `feat: add streamed clean session controls`.
+- [x] **Step 1: Write failing API tests** for the recheck phase arriving before scan completion; cap rejection yielding no progress/deletion; confirmed unit executing only after `confirm`; `skip` making no delete; `stop` during recheck preventing all deletes; pause/resume holding before the next unit; cross-origin and stale/wrong-unit controls being rejected; stream disconnect stopping later units.
+- [x] **Step 2: Run** `node --test tests/api.test.js`; verify the new tests fail against the current endpoint.
+- [x] **Step 3: Implement** an active clean-session state machine in `index.js`; send headers and a “Rechecking current GitHub state — no deletions yet” phase before the fresh scan; group only server-confirmed actions; await unit decisions and pause/resume; finish or stop with an explicit summary.
+- [x] **Step 4: Preserve** the existing cap, same-origin JSON checks, action-shape validation, server revalidation, audit fail-closed behavior, and single-clean lock.
+- [x] **Step 5: Run** `node --test tests/api.test.js tests/execute.test.js tests/select.test.js`; expect all tests PASS using fake scan/client dependencies only.
+- [x] **Step 6: Commit** as `feat: add streamed clean session controls`.
 
 ### Task 3: Progress panel, confirmation option, and controls
 

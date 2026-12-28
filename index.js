@@ -1,11 +1,16 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { GitHubClient } from "./lib/github.js";
 import { scanAccount } from "./lib/scan.js";
-import { selectDeletions, validateActions } from "./lib/clean.js";
-import { executeClean } from "./lib/execute.js";
+import {
+  groupActionsIntoUnits,
+  selectDeletions,
+  validateActions,
+} from "./lib/clean.js";
+import { executeCleanUnits } from "./lib/execute.js";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 7777;
@@ -99,6 +104,120 @@ function isJsonRequest(req) {
   );
 }
 
+function makeCleanSession(jobId, res, confirmEach) {
+  let paused = false;
+  let stopRequested = false;
+  let finished = false;
+  let decision = null;
+  let resume = null;
+  let stopMessage = "Stop requested; waiting for the current safe unit to finish.";
+
+  const write = (event) => {
+    if (!res.destroyed && !res.writableEnded)
+      res.write(JSON.stringify({ jobId, ...event }) + "\n");
+  };
+
+  const waitUntilResumed = async () => {
+    if (!paused) return !stopRequested;
+    write({ type: "paused", message: "Paused before the next cleanup unit." });
+    await new Promise((resolve) => (resume = resolve));
+    resume = null;
+    if (stopRequested) return false;
+    write({ type: "resumed", message: "Resuming cleanup." });
+    return true;
+  };
+
+  const authorizeUnit = async (unit, index, total) => {
+    if (stopRequested) return "stop";
+    if (!(await waitUntilResumed())) return "stop";
+    if (!confirmEach) return "confirm";
+
+    const choice = await new Promise((resolve) => {
+      decision = { unitId: unit.id, resolve };
+      write({
+        type: "confirmation",
+        unitId: unit.id,
+        index,
+        total,
+        kind: unit.kind,
+        repo: unit.repo,
+        label: unit.label,
+        itemLabels: unit.actions.map((action) => action.label),
+      });
+    });
+    decision = null;
+    if (choice !== "confirm") return choice;
+    if (!(await waitUntilResumed())) return "stop";
+    return "confirm";
+  };
+
+  return {
+    id: jobId,
+    confirmEach,
+    write,
+    authorizeUnit,
+    get stopRequested() {
+      return stopRequested;
+    },
+    get finished() {
+      return finished;
+    },
+    markFinished() {
+      finished = true;
+    },
+    requestStop(message, emit = true) {
+      if (finished) return;
+      stopRequested = true;
+      paused = false;
+      stopMessage = message ?? stopMessage;
+      resume?.();
+      resume = null;
+      if (decision) {
+        const pending = decision;
+        decision = null;
+        pending.resolve("stop");
+      }
+      if (emit) write({ type: "stopping", message: stopMessage });
+    },
+    control(command, unitId) {
+      if (finished) return { status: 409, error: "Clean session has finished." };
+      if (command === "pause") {
+        if (stopRequested)
+          return { status: 409, error: "Clean is already stopping." };
+        paused = true;
+        return {
+          status: 200,
+          data: { accepted: true, message: "Pause will take effect between safe units." },
+        };
+      }
+      if (command === "resume") {
+        if (stopRequested)
+          return { status: 409, error: "Clean is already stopping." };
+        paused = false;
+        resume?.();
+        resume = null;
+        return { status: 200, data: { accepted: true } };
+      }
+      if (command === "stop") {
+        this.requestStop();
+        return { status: 200, data: { accepted: true, message: stopMessage } };
+      }
+      if (command === "confirm" || command === "skip") {
+        if (!decision || decision.unitId !== unitId)
+          return {
+            status: 409,
+            error: "No matching cleanup unit is waiting for confirmation.",
+          };
+        const pending = decision;
+        decision = null;
+        pending.resolve(command);
+        return { status: 200, data: { accepted: true } };
+      }
+      return { status: 400, error: "Unknown clean control command." };
+    },
+  };
+}
+
 function send(res, status, body, type = "application/json") {
   res.writeHead(status, { "Content-Type": type });
   res.end(body);
@@ -126,8 +245,9 @@ export function makeServer({
   clientFactory = (t) => new GitHubClient(t),
   cap = 25,
   auditDir = ROOT,
+  minDelay = 250,
 } = {}) {
-  let cleanRunning = false;
+  let activeClean = null;
   const server = http.createServer(async (req, res) => {
     const { pathname } = new URL(req.url, "http://127.0.0.1");
     // A lifted-cap clean of 2000 actions can run for many minutes.
@@ -219,6 +339,24 @@ export function makeServer({
         return sendJSON(res, 200, data);
       }
 
+      if (req.method === "POST" && pathname === "/api/clean/control") {
+        if (!isJsonRequest(req))
+          return sendJSON(res, 403, {
+            error: "Content-Type must be application/json",
+          });
+        if (!sameOriginOk(req))
+          return sendJSON(res, 403, { error: "Cross-origin posts are not allowed" });
+        const body = JSON.parse((await readBody(req)) || "{}");
+        if (typeof body.jobId !== "string" || typeof body.command !== "string")
+          return sendJSON(res, 400, { error: "jobId and command are required" });
+        if (!activeClean || activeClean.id !== body.jobId)
+          return sendJSON(res, 409, { error: "No matching active clean session." });
+        const result = activeClean.control(body.command, body.unitId);
+        return result.status === 200
+          ? sendJSON(res, 200, result.data)
+          : sendJSON(res, result.status, { error: result.error });
+      }
+
       if (req.method === "POST" && pathname === "/api/clean") {
         // CSRF gate: browsers may send "simple" cross-site POSTs without a
         // preflight; require JSON content-type and a same-origin Origin.
@@ -233,6 +371,8 @@ export function makeServer({
         const actions = body.actions;
         if (!Array.isArray(actions))
           return sendJSON(res, 400, { error: "actions must be an array" });
+        if (body.confirmEach != null && typeof body.confirmEach !== "boolean")
+          return sendJSON(res, 400, { error: "confirmEach must be a boolean" });
         if (actions.length > 2000)
           return sendJSON(res, 400, { error: "Too many actions (max 2000 per clean)" });
         if (!body.liftCap && actions.length > cap)
@@ -249,60 +389,97 @@ export function makeServer({
         const derived = deriveOptions(actions);
         if (derived.error) return sendJSON(res, 400, { error: derived.error });
 
-        if (cleanRunning)
+        if (activeClean)
           return sendJSON(res, 409, { error: "A clean is already running — wait for it to finish" });
-        cleanRunning = true;
+        const session = makeCleanSession(randomUUID(), res, body.confirmEach === true);
+        activeClean = session;
+        res.writeHead(200, {
+          "Content-Type": "application/x-ndjson",
+          "Cache-Control": "no-store",
+          "X-Accel-Buffering": "no",
+        });
+        res.on("close", () => {
+          if (!session.finished && !res.writableEnded)
+            session.requestStop("Browser connection closed; stopping before the next safe unit.", false);
+        });
         try {
-          // Double-key rule: independently re-scan and re-select from the
-          // options implied by the action list; execute only actions both
-          // sides agree on — using the server's fresh action objects.
-          const scanData = await scan(clientFactory(t));
-          const serverActions = selectDeletions(scanData, derived.options);
-          const { ok, rejected } = validateActions(actions, serverActions);
-
-          const auditPath = path.join(
-            auditDir,
-            `deleted-${new Date().toISOString().slice(0, 10)}.jsonl`,
-          );
-          const audit = (entry) =>
-            fs.appendFileSync(auditPath, JSON.stringify(entry) + "\n");
-
-          res.writeHead(200, {
-            "Content-Type": "application/x-ndjson",
-            "Cache-Control": "no-store",
-          });
-          const write = (obj) => res.write(JSON.stringify(obj) + "\n");
-          let summary;
           try {
-            summary = await executeClean(clientFactory(t), ok, {
+            session.write({
+              type: "phase",
+              phase: "rechecking",
+              message: "Rechecking current GitHub state — no deletions yet.",
+            });
+            // Double-key rule: independently re-scan and re-select from the
+            // options implied by the action list; only fresh server actions
+            // that match the client confirmation become executable units.
+            const scanData = await scan(clientFactory(t));
+            const serverActions = selectDeletions(scanData, derived.options);
+            const { ok, rejected } = validateActions(actions, serverActions);
+            const units = groupActionsIntoUnits(ok);
+            session.write({
+              type: "phase",
+              phase: "ready",
+              message: `Fresh re-check complete: ${units.length} safe cleanup units; no deletions have happened yet.`,
+              totalUnits: units.length,
+            });
+            const auditPath = path.join(
+              auditDir,
+              `deleted-${new Date().toISOString().slice(0, 10)}.jsonl`,
+            );
+            const audit = (entry) =>
+              fs.appendFileSync(auditPath, JSON.stringify(entry) + "\n");
+            let unitIndex = 0;
+            const summary = await executeCleanUnits(clientFactory(t), units, {
+              minDelay,
               log: audit,
-              onProgress: (done, total, action) =>
-                write({ type: "progress", done, total, label: action.label }),
+              authorizeUnit: (unit) =>
+                session.authorizeUnit(unit, ++unitIndex, units.length),
+              onProgress: (done, total, unit, outcomes) =>
+                session.write({
+                  type: "progress",
+                  done,
+                  total,
+                  unitId: unit.id,
+                  kind: unit.kind,
+                  repo: unit.repo,
+                  label: unit.label,
+                  outcomes,
+                }),
+            });
+            const unitResults = summary.unitResults;
+            const notStarted = units.slice(unitResults.length).map((unit) => ({
+              unitId: unit.id,
+              kind: unit.kind,
+              repo: unit.repo,
+              label: unit.label,
+            }));
+            session.write({
+              type: "summary",
+              ...summary,
+              completed: unitResults.length,
+              totalUnits: units.length,
+              stopped: session.stopRequested || summary.stopped,
+              notStarted,
+              rejected: rejected.map((a) => ({
+                kind: a.kind,
+                repo: a.repo ?? a.org ?? null,
+                id: a.id ?? a.versionId,
+                label: a.label,
+                reason: "not confirmed by server re-check",
+              })),
             });
           } catch (err) {
-            write({
+            session.write({
               type: "fatal",
-              error: `Clean halted; audit logging failed or the connection closed: ${err.message}`,
+              error: `Clean halted before any further safe unit: ${err.message}`,
             });
-            res.end();
-            return;
           }
-          write({
-            type: "summary",
-            ...summary,
-            rejected: rejected.map((a) => ({
-              kind: a.kind,
-              repo: a.repo ?? a.org ?? null,
-              id: a.id ?? a.versionId,
-              label: a.label,
-              reason: "not confirmed by server re-check",
-            })),
-          });
-          res.end();
-          return;
         } finally {
-          cleanRunning = false;
+          session.markFinished();
+          if (activeClean === session) activeClean = null;
+          if (!res.writableEnded) res.end();
         }
+        return;
       }
 
       sendJSON(res, 404, { error: "Not found" });
