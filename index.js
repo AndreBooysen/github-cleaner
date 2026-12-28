@@ -158,6 +158,22 @@ export function makeServer({
           MIME[".js"],
         );
       }
+      if (req.method === "GET" && pathname === "/summary-view.js") {
+        return send(
+          res,
+          200,
+          fs.readFileSync(path.join(ROOT, "public", "summary-view.js")),
+          MIME[".js"],
+        );
+      }
+      if (req.method === "GET" && pathname === "/style.css") {
+        return send(
+          res,
+          200,
+          fs.readFileSync(path.join(ROOT, "public", "style.css")),
+          MIME[".css"],
+        );
+      }
 
       if (req.method === "GET" && pathname === "/api/me") {
         const t = getToken();

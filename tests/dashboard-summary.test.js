@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { markData, buildActions, buildSummary } from "../public/selection.js";
+import { renderSummary } from "../public/summary-view.js";
 
 const settings = (overrides = {}) => ({
   releases: { on: true, n: 1 },
@@ -135,4 +136,28 @@ test("reports incomplete package inventory when a package-type scan failed", () 
   });
   const opts = settings();
   assert.equal(buildSummary(markData(data, opts), opts).packageListingIncomplete, true);
+});
+
+test("summary markup escapes repo labels and bounds chart bar widths", () => {
+  const markup = renderSummary({
+    candidateCount: 6,
+    categories: [
+      { key: "releases", count: 6 },
+      { key: "packages", count: 2 },
+      { key: "artifacts", count: 0 },
+      { key: "runs", count: 0 },
+      { key: "caches", count: 0 },
+    ],
+    artifactBytesTotal: 1048576,
+    artifactBytesSelected: 524288,
+    artifactBytesByRepo: [{ repo: "<img src=x>", bytes: 524288 }],
+    otherArtifactBytes: 0,
+    packageListingIncomplete: true,
+  });
+  assert.match(markup, /&lt;img src=x&gt;/);
+  assert.doesNotMatch(markup, /<img src=x>/);
+  assert.match(markup, /width:100%/);
+  assert.match(markup, /private package sizes/i);
+  assert.match(markup, /package inventory is incomplete/i);
+  assert.doesNotMatch(markup, /NaN|Infinity/);
 });

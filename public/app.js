@@ -1,4 +1,5 @@
-import { markData, buildActions } from "./selection.js";
+import { markData, buildActions, buildSummary } from "./selection.js";
+import { renderSummary } from "./summary-view.js";
 
 let settings = {
   releases: { on: true, n: 3 },
@@ -110,9 +111,9 @@ function headerHTML(data) {
         ),
       0,
     );
-    bar = `<p class="muted">Quota meter: GitHub's billing API isn't populated for this account. Estimate from artifact sizes: <b>${humanBytes(
+    bar = `<p class="muted">GitHub's billing API isn't populated for this account. Known Actions artifact sizes: <b>${humanBytes(
       artBytes,
-    )}</b> of 500 MB — private packages also count against the pool but their sizes aren't exposed by the API.</p>`;
+    )}</b>. This is not total storage usage; private package sizes aren't exposed by the API.</p>`;
   }
   return `${bar}
     <div class="grid">
@@ -284,8 +285,10 @@ function accountSection(acct) {
 
 function render(data) {
   const view = markData(data, settings);
+  const cleanupSummary = renderSummary(buildSummary(view, settings));
   $("#content").innerHTML =
     headerHTML(view) +
+    cleanupSummary +
     cleanPanelHTML(view) +
     `<div class="grid"><button id="rescan">Rescan</button></div>` +
     view.accounts.map(accountSection).join("") +

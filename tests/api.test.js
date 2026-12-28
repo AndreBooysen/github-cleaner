@@ -281,6 +281,15 @@ test("serves the shared selection module used by the dashboard", async () => {
     const response = await fetch(`${base}/selection.js`);
     assert.equal(response.status, 200);
     assert.match(await response.text(), /export function markData/);
+
+    const summaryView = await fetch(`${base}/summary-view.js`);
+    assert.equal(summaryView.status, 200);
+    assert.match(await summaryView.text(), /export function renderSummary/);
+
+    const stylesheet = await fetch(`${base}/style.css`);
+    assert.equal(stylesheet.status, 200);
+    assert.match(stylesheet.headers.get("content-type"), /text\/css/);
+    assert.match(await stylesheet.text(), /\.cleanup-summary/);
   } finally {
     server.close();
     server.closeAllConnections?.();
