@@ -92,7 +92,19 @@ function headerHTML(data) {
       <span class="bar" style="flex:1"><i style="width:${pct}%"></i></span>
     </div>`;
   } else {
-    bar = `<p class="muted">Storage usage unavailable from billing API — sizes below are computed from item metadata.</p>`;
+    const artBytes = data.accounts.reduce(
+      (n, a) =>
+        n +
+        a.repos.reduce(
+          (m, r) =>
+            m + r.artifacts.reduce((x, y) => x + (y.sizeBytes ?? 0), 0),
+          0,
+        ),
+      0,
+    );
+    bar = `<p class="muted">Quota meter: GitHub's billing API isn't populated for this account. Estimate from artifact sizes: <b>${humanBytes(
+      artBytes,
+    )}</b> of 500 MB — private packages also count against the pool but their sizes aren't exposed by the API.</p>`;
   }
   return `${bar}
     <div class="grid">
