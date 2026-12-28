@@ -88,7 +88,7 @@ test("log callback receives one audit entry per outcome", async () => {
     "/repos/u/repo/releases/2": { status: 422, msg: "boom" },
   });
   const entries = [];
-  await executeClean(c, [rel(1, "v1"), rel(2, "v2")], OPTS, { log: (e) => entries.push(e) });
+  await executeClean(c, [rel(1, "v1"), rel(2, "v2")], { ...OPTS, log: (e) => entries.push(e) });
   assert.equal(entries.length, 3); // release 1, tag v1, release 2
   assert.deepEqual(entries.map((e) => e.status), ["deleted", "deleted", "failed"]);
 });
