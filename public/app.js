@@ -1,4 +1,10 @@
-let keepN = 3;
+let settings = {
+  releases: { on: true, n: 3 },
+  packages: { on: true, n: 3 },
+  artifacts: { on: true, n: 3 },
+  runs: { on: true, n: 3 },
+  caches: { on: true },
+};
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) =>
@@ -34,6 +40,110 @@ async function api(path, opts) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? `${res.status} ${path}`);
   return data;
+}
+
+/* ---------- marking (what the rules select) ---------- */
+
+function mark(list, s) {
+  if (!s.on) return list.map((x) => ({ ...x, delete: false }));
+  return list.map((x, i) => ({ ...x, delete: i >= s.n }));
+}
+
+function markRuns(runs, s) {
+  if (!s.on) return runs.map((r) => ({ ...r, delete: false }));
+  const seen = new Map();
+  return runs.map((r) => {
+    const name = r.name ?? "unknown";
+    const idx = seen.get(name) ?? 0;
+    seen.set(name, idx + 1);
+    return { ...r, delete: idx >= s.n };
+  });
+}
+
+function markArtifacts(artifacts, s) {
+  const groups = [];
+  const byRun = new Map();
+  for (const a of artifacts) {
+    const key = a.runId ?? `orphan-${a.id}`;
+    if (!byRun.has(key)) {
+      byRun.set(key, []);
+      groups.push(key);
+    }
+    byRun.get(key).push(a);
+  }
+  const delSets = s.on ? new Set(groups.slice(s.n)) : new Set();
+  return artifacts.map((a) => ({
+    ...a,
+    delete: delSets.has(a.runId ?? `orphan-${a.id}`),
+  }));
+}
+
+/* ---------- action list for the server ---------- */
+
+function buildActions(data) {
+  const actions = [];
+  for (const acct of data.accounts) {
+    for (const p of acct.packages)
+      for (const v of p.versions)
+        if (v.delete)
+          actions.push({
+            kind: "package",
+            type: p.type,
+            name: p.name,
+            org: p.org ?? null,
+            versionId: v.id,
+            label: `${p.name}@${v.version ?? v.name ?? v.id}`,
+          });
+    for (const repo of acct.repos) {
+      const keptTags = new Set(
+        repo.releases.filter((r) => !r.delete).map((r) => r.tag),
+      );
+      for (const r of repo.releases)
+        if (r.delete)
+          actions.push({
+            kind: "release",
+            repo: repo.fullName,
+            id: r.id,
+            tag: r.draft || keptTags.has(r.tag) ? null : r.tag,
+            label: r.name || r.tag || String(r.id),
+          });
+      for (const a of repo.artifacts)
+        if (a.delete)
+          actions.push({
+            kind: "artifact",
+            repo: repo.fullName,
+            id: a.id,
+            label: a.name ?? String(a.id),
+          });
+      for (const r of repo.workflowRuns)
+        if (r.delete)
+          actions.push({
+            kind: "run",
+            repo: repo.fullName,
+            id: r.id,
+            label: `${r.name ?? "unknown"} #${r.id}`,
+          });
+      for (const c of repo.caches)
+        if (c.delete)
+          actions.push({
+            kind: "cache",
+            repo: repo.fullName,
+            id: c.id,
+            label: c.key ?? String(c.id),
+          });
+    }
+  }
+  return actions;
+}
+
+function ruleOptions() {
+  return {
+    releases: settings.releases.on ? settings.releases.n : 0,
+    packages: settings.packages.on ? settings.packages.n : 0,
+    artifacts: settings.artifacts.on ? settings.artifacts.n : 0,
+    runs: settings.runs.on ? settings.runs.n : 0,
+    caches: settings.caches.on,
+  };
 }
 
 /* ---------- auth ---------- */
@@ -108,20 +218,40 @@ function headerHTML(data) {
   }
   return `${bar}
     <div class="grid">
-      <label>Keep latest <input type="number" id="keepN" min="1" value="${keepN}" style="width:4em"> per category</label>
       <span class="muted">${data.accounts.reduce((n, a) => n + a.repos.length, 0)} repos · ${data.accounts.reduce((n, a) => n + a.packages.length, 0)} packages
       · token scopes: ${data.scopes?.join(", ") || "—"}</span>
     </div>`;
 }
 
-function mark(list) {
-  return list.map((item, i) => ({ ...item, delete: i >= keepN }));
+function cleanPanelHTML(data) {
+  const selected = buildActions(data).length;
+  const cat = (key, label, extra = "") =>
+    `<label><input type="checkbox" data-cat="${key}" ${settings[key].on ? "checked" : ""}> ${label}
+      ${extra ? `keep <input type="number" data-n="${key}" min="1" value="${settings[key].n}" style="width:3.5em">` : ""}</label>`;
+  return `<div class="card">
+    <b>Clean rules</b> <span class="muted">— keep the latest N per category, delete the rest. Ticks and numbers apply live to the markers below.</span>
+    <div class="grid">
+      ${cat("releases", "Releases", 1)}
+      ${cat("packages", "Packages", 1)}
+      ${cat("artifacts", "Artifacts per run", 1)}
+      ${cat("runs", "Runs per workflow", 1)}
+      ${cat("caches", "Caches (delete all)")}
+    </div>
+    <div class="grid">
+      <button class="primary" id="cleanBtn" ${selected ? "" : "disabled"}>Clean ${selected} selected item${selected === 1 ? "" : "s"}</button>
+      <label class="muted"><input type="checkbox" id="liftCap"> lift first-run safety cap (25)</label>
+      <span class="muted">Nothing is deleted until you press Clean. The server re-checks every item against fresh data before deleting.</span>
+    </div>
+    <div id="cleanResult"></div>
+  </div>`;
 }
 
 function countStats(list) {
   const del = list.filter((x) => x.delete);
   const bytes = del.reduce((n, x) => n + (x.assetBytes ?? x.sizeBytes ?? 0), 0);
-  return `${del.length} to delete${bytes ? ` · ${humanBytes(bytes)}` : ""}`;
+  return del.length
+    ? `${del.length} to delete${bytes ? ` · ${humanBytes(bytes)}` : ""}`
+    : "none to delete";
 }
 
 function itemTable(list, columns) {
@@ -139,43 +269,30 @@ function itemTable(list, columns) {
     .join("")}</table>`;
 }
 
-/** Group artifacts by the workflow run that produced them. Artifacts from
- *  one run form a set and are kept or deleted together, whole set. */
-function groupArtifacts(artifacts, keepN) {
-  const groups = new Map();
-  for (const a of artifacts) {
-    const key = a.runId ?? `orphan-${a.id}`;
-    if (!groups.has(key))
-      groups.set(key, {
-        runId: key,
-        runName: a.runName,
-        runBranch: a.runBranch,
-        runCreatedAt: a.runCreatedAt,
-        items: [],
-      });
-    groups.get(key).items.push(a);
-  }
-  const arr = [...groups.values()];
-  arr.forEach((g, gi) => {
-    g.delete = gi >= keepN;
-    for (const item of g.items) item.delete = g.delete;
-  });
-  return arr;
-}
-
 function artifactsBlock(repo) {
-  const groups = groupArtifacts(repo.artifacts, keepN);
-  const del = repo.artifacts.filter((a) => a.delete);
+  const arts = markArtifacts(repo.artifacts, settings.artifacts);
+  const del = arts.filter((a) => a.delete);
   const bytes = del.reduce((n, a) => n + (a.sizeBytes ?? 0), 0);
   const stats = del.length
     ? `${del.length} to delete · ${humanBytes(bytes)}`
     : "none to delete";
+
+  const groups = [];
+  const byRun = new Map();
+  for (const a of arts) {
+    const key = a.runId ?? `orphan-${a.id}`;
+    if (!byRun.has(key)) {
+      byRun.set(key, []);
+      groups.push({ key, items: [] });
+    }
+    byRun.get(key).push(a);
+  }
   const rows = groups
-    .map(
-      (g) =>
-        `<tr><td colspan="3"><b>Run:</b> ${esc(g.runName ?? `#${g.runId}`)}
-          <span class="muted">— ${esc(g.runBranch ?? "?")} · ${age(g.runCreatedAt)} · ${g.items.length} file(s)</span></td>
-          <td><span class="tag ${g.delete ? "del" : "keep"}">${g.delete ? "delete" : "keep"}</span></td></tr>` +
+    .map((g) => {
+      const a0 = g.items[0];
+      return `<tr><td colspan="3"><b>Run:</b> ${esc(a0.runName ?? `#${g.key}`)}
+          <span class="muted">— ${esc(a0.runBranch ?? "?")} · ${age(a0.runCreatedAt)} · ${g.items.length} file(s)</span></td>
+          <td><span class="tag ${a0.delete ? "del" : "keep"}">${a0.delete ? "delete" : "keep"}</span></td></tr>` +
         g.items
           .map(
             (a) =>
@@ -183,21 +300,21 @@ function artifactsBlock(repo) {
                 a.expired ? ' <span class="warn">expired</span>' : ""
               }</td><td>${humanBytes(a.sizeBytes)}</td><td>${age(a.createdAt)}</td><td></td></tr>`,
           )
-          .join(""),
-    )
+          .join("");
+    })
     .join("");
   return `<h4 style="margin:10px 0 0">Artifacts <span class="muted">— grouped by workflow run (whole sets are kept or deleted) · ${stats} · counts against 500 MB</span></h4>
-    ${repo.artifacts.length ? `<table><tr><th>Artifact</th><th>Size</th><th>Age</th><th>Plan</th></tr>${rows}</table>` : `<p class="muted" style="margin:4px 0">Empty ✓</p>`}`;
+    ${arts.length ? `<table><tr><th>Artifact</th><th>Size</th><th>Age</th><th>Plan</th></tr>${rows}</table>` : `<p class="muted" style="margin:4px 0">Empty ✓</p>`}`;
 }
 
 function repoSection(repo) {
-  const releases = mark(repo.releases);
-  const runs = mark(repo.workflowRuns);
-  const caches = repo.caches.map((c) => ({ ...c, delete: true }));
+  const releases = mark(repo.releases, settings.releases);
+  const runs = markRuns(repo.workflowRuns, settings.runs);
+  const caches = repo.caches.map((c) => ({ ...c, delete: settings.caches.on }));
 
   const relBytes = repo.releases.reduce((n, r) => n + r.assetBytes, 0);
-  const artBytes = repo.artifacts.reduce((n, a) => n + a.sizeBytes, 0);
-  const cacheBytes = repo.caches.reduce((n, c) => n + c.sizeBytes, 0);
+  const artBytes = repo.artifacts.reduce((n, a) => n + (a.sizeBytes ?? 0), 0);
+  const cacheBytes = repo.caches.reduce((n, c) => n + (c.sizeBytes ?? 0), 0);
 
   const errs = repo.errors.length
     ? repo.errors.map((e) => `<p class="err">⚠ ${esc(e.kind ?? "")}: ${esc(e.message)}</p>`).join("")
@@ -241,7 +358,7 @@ function packagesSection(packages) {
   return `<details open><summary>Packages <span class="muted">— ${packages.length} packages, ${total} versions (count against 500 MB when private)</span></summary>
     ${packages
       .map((p) => {
-        const versions = mark(p.versions);
+        const versions = mark(p.versions, settings.packages);
         return `<p style="margin:10px 0 2px"><b>${esc(p.name)}</b>
           <span class="muted">· ${esc(p.type)} · ${esc(p.visibility)} — ${countStats(versions)}</span></p>
           ${itemTable(versions, [
@@ -273,8 +390,8 @@ function accountSection(acct) {
 function render(data) {
   $("#content").innerHTML =
     headerHTML(data) +
-    `<div class="grid"><button class="primary" id="rescan">Rescan</button>
-     <span class="muted">Nothing is deleted yet — this pass only shows the state of everything.</span></div>` +
+    cleanPanelHTML(data) +
+    `<div class="grid"><button id="rescan">Rescan</button></div>` +
     data.accounts.map(accountSection).join("") +
     (data.errors?.length
       ? `<div class="card"><b>Scan errors</b>${data.errors
@@ -282,11 +399,60 @@ function render(data) {
           .join("")}</div>`
       : "");
 
-  $("#keepN").addEventListener("change", (e) => {
-    keepN = Math.max(1, Number(e.target.value) || 3);
-    render(data);
-  });
+  for (const cb of document.querySelectorAll("[data-cat]"))
+    cb.addEventListener("change", (e) => {
+      settings[e.target.dataset.cat].on = e.target.checked;
+      render(data);
+    });
+  for (const num of document.querySelectorAll("[data-n]"))
+    num.addEventListener("change", (e) => {
+      settings[e.target.dataset.n].n = Math.max(1, Number(e.target.value) || 3);
+      render(data);
+    });
   $("#rescan").addEventListener("click", () => loadScan().catch(showErr));
+  $("#cleanBtn").addEventListener("click", () => clean(data).catch(showErr));
+}
+
+/* ---------- clean ---------- */
+
+async function clean(data) {
+  const actions = buildActions(data);
+  if (!actions.length) return;
+  const cats = Object.entries(settings)
+    .filter(([, s]) => s.on)
+    .map(([k]) => k);
+  const liftCap = $("#liftCap").checked;
+  if (
+    !confirm(
+      `Delete ${actions.length} item(s) — categories: ${cats.join(", ")}?\n\n` +
+        `Releases delete with their git tags. This cannot be undone.`,
+    )
+  )
+    return;
+  $("#cleanBtn").disabled = true;
+  $("#status").textContent = `Cleaning ${actions.length} item(s)…`;
+  try {
+    const summary = await api("/api/clean", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actions, options: ruleOptions(), liftCap }),
+    });
+    const parts = [
+      `<b>Clean finished:</b> ${summary.deleted} deleted, ${summary.skipped.length} skipped, ${summary.failed.length} failed, ${summary.rejected.length} not confirmed by server re-check.`,
+    ];
+    for (const s of summary.skipped)
+      parts.push(`<p class="warn">skipped: ${esc(s.action.label)} — ${esc(s.reason ?? s.error ?? "")}</p>`);
+    for (const f of summary.failed)
+      parts.push(`<p class="err">failed: ${esc(f.action.label)} — ${esc(f.error ?? "")}</p>`);
+    for (const r of summary.rejected)
+      parts.push(`<p class="warn">not re-confirmed: ${esc(r.label ?? r.id)}</p>`);
+    parts.push(`<button id="rescanAfter">Rescan to refresh</button>`);
+    $("#cleanResult").innerHTML = parts.join("");
+    $("#rescanAfter").addEventListener("click", () => loadScan().catch(showErr));
+    $("#status").textContent = "Clean done — rescan to see the new state";
+  } finally {
+    $("#cleanBtn").disabled = false;
+  }
 }
 
 function showErr(err) {
