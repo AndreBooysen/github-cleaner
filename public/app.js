@@ -1,5 +1,9 @@
 import { markData, buildActions, buildSummary } from "./selection.js";
 import { renderSummary } from "./summary-view.js";
+import {
+  renderCleanProgress,
+  unitResultStatus,
+} from "./clean-progress.js";
 
 let settings = {
   releases: { on: true, n: 3 },
@@ -10,6 +14,7 @@ let settings = {
 };
 
 const $ = (sel) => document.querySelector(sel);
+let activeClean = null;
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
@@ -140,6 +145,10 @@ function cleanPanelHTML(data) {
       <button class="primary" id="cleanBtn" ${selected ? "" : "disabled"}>Clean ${selected} selected item${selected === 1 ? "" : "s"}</button>
       <label class="muted"><input type="checkbox" id="liftCap"> lift first-run safety cap (25)</label>
       <span class="muted">Nothing is deleted until you press Clean. The server re-checks every item against fresh data before deleting.</span>
+    </div>
+    <div class="grid clean-options">
+      <label><input type="checkbox" id="confirmEach"> Confirm each cleanup unit before it starts</label>
+      <span class="muted">Off by default. Releases sharing a tag and artifacts from one run are confirmed together.</span>
     </div>
     <div id="cleanResult"></div>
   </div>`;
@@ -310,9 +319,143 @@ function render(data) {
     });
   $("#rescan").addEventListener("click", () => loadScan().catch(showErr));
   $("#cleanBtn").addEventListener("click", () => clean(view).catch(showErr));
+  $("#cleanResult").addEventListener("click", (event) => {
+    if (event.target.closest("#rescanAfter")) {
+      loadScan().catch(showErr);
+      return;
+    }
+    const button = event.target.closest("[data-clean-command]");
+    if (!button || !activeClean) return;
+    sendCleanControl(button.dataset.cleanCommand, button.dataset.unitId).catch((err) => {
+      if (!activeClean) return;
+      activeClean.awaitingControl = false;
+      activeClean.error = err.message;
+      renderActiveClean();
+    });
+  });
 }
 
 /* ---------- clean ---------- */
+
+function renderActiveClean() {
+  const result = $("#cleanResult");
+  if (!result || !activeClean) return;
+  result.innerHTML = renderCleanProgress(activeClean);
+  if (activeClean.summary && activeClean.running === false) {
+    const refresh = document.createElement("button");
+    refresh.id = "rescanAfter";
+    refresh.textContent = "Rescan to refresh";
+    result.append(refresh);
+  }
+}
+
+async function sendCleanControl(command, unitId) {
+  if (!activeClean?.jobId) throw new Error("The clean session is not ready for controls yet.");
+  activeClean.awaitingControl = true;
+  activeClean.error = "";
+  if (command === "pause") activeClean.pauseRequested = true;
+  if (command === "stop") activeClean.stopping = true;
+  renderActiveClean();
+
+  const res = await fetch("/api/clean/control", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jobId: activeClean.jobId,
+      command,
+      ...(unitId ? { unitId } : {}),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error ?? `${res.status} /api/clean/control`);
+  activeClean.awaitingControl = false;
+  if (command === "resume") {
+    activeClean.paused = false;
+    activeClean.pauseRequested = false;
+  }
+  if (command === "stop") activeClean.stopping = true;
+  renderActiveClean();
+}
+
+function updateCleanEvent(event) {
+  if (!activeClean) return;
+  if (event.jobId) activeClean.jobId = event.jobId;
+  activeClean.error = "";
+  switch (event.type) {
+    case "phase":
+      activeClean.phase = event.phase;
+      activeClean.message = event.message;
+      activeClean.total = event.totalUnits ?? activeClean.total;
+      if (event.label) activeClean.currentLabel = event.label;
+      break;
+    case "confirmation":
+      activeClean.phase = "running";
+      activeClean.waitingUnit = event;
+      activeClean.awaitingControl = false;
+      activeClean.pauseRequested = false;
+      activeClean.currentLabel = "";
+      break;
+    case "progress":
+      activeClean.phase = "running";
+      activeClean.done = event.done;
+      activeClean.total = event.total;
+      activeClean.currentLabel = event.label;
+      activeClean.message = `Settled safe unit ${event.done} of ${event.total}: ${event.label}.`;
+      activeClean.waitingUnit = null;
+      activeClean.awaitingControl = false;
+      activeClean.pauseRequested = false;
+      activeClean.results.push({
+        unitId: event.unitId,
+        kind: event.kind,
+        repo: event.repo,
+        label: event.label,
+        outcomes: event.outcomes ?? [],
+        status: unitResultStatus(event.outcomes ?? []),
+      });
+      break;
+    case "paused":
+      activeClean.phase = "paused";
+      activeClean.paused = true;
+      activeClean.pauseRequested = false;
+      activeClean.awaitingControl = false;
+      activeClean.message = event.message;
+      break;
+    case "resumed":
+      activeClean.phase = "running";
+      activeClean.paused = false;
+      activeClean.pauseRequested = false;
+      activeClean.message = event.message;
+      break;
+    case "stopping":
+      activeClean.stopping = true;
+      activeClean.awaitingControl = false;
+      activeClean.message = event.message;
+      break;
+    case "fatal":
+      activeClean.running = false;
+      activeClean.phase = "finished";
+      activeClean.error = event.error;
+      activeClean.mayHavePartialUnit = event.mayHavePartialUnit === true;
+      activeClean.message = activeClean.mayHavePartialUnit
+        ? "The current safe unit may be incomplete; check GitHub state before trying again."
+        : "Fresh re-check failed before execution; no deletions started.";
+      $("#status").textContent = "Clean halted — review the results before rescanning";
+      break;
+    case "summary":
+      activeClean.running = false;
+      activeClean.phase = "finished";
+      activeClean.summary = event;
+      activeClean.waitingUnit = null;
+      activeClean.paused = false;
+      activeClean.stopping = false;
+      activeClean.awaitingControl = false;
+      $("#status").textContent = event.stopped
+        ? "Clean stopped safely — completed deletions cannot be undone"
+        : "Clean done — rescan to see the new state";
+      break;
+  }
+  renderActiveClean();
+}
 
 async function clean(data) {
   const actions = buildActions(data, settings);
@@ -321,6 +464,7 @@ async function clean(data) {
     .filter(([, s]) => s.on)
     .map(([k]) => k);
   const liftCap = $("#liftCap").checked;
+  const confirmEach = $("#confirmEach").checked;
   if (
     !confirm(
       `Delete ${actions.length} item(s) — categories: ${cats.join(", ")}?\n\n` +
@@ -329,54 +473,89 @@ async function clean(data) {
   )
     return;
   $("#cleanBtn").disabled = true;
-  $("#status").textContent = `Cleaning ${actions.length} item(s)…`;
+  $("#status").textContent = `Starting clean for ${actions.length} item(s)…`;
+  activeClean = {
+    running: true,
+    phase: "starting",
+    message: "Starting a fresh server re-check…",
+    done: 0,
+    total: 0,
+    results: [],
+    paused: false,
+    stopping: false,
+    awaitingControl: false,
+  };
+  setCleanBusy(true);
+  renderActiveClean();
   try {
     const res = await fetch("/api/clean", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ actions, liftCap }),
+      body: JSON.stringify({ actions, liftCap, confirmEach }),
     });
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
+      const message = errData.error ?? `${res.status} /api/clean`;
+      if (/first-run safety cap/i.test(message)) {
+        activeClean.running = false;
+        activeClean.phase = "finished";
+        activeClean.message = "Clean not started.";
+        activeClean.error = "";
+        $("#cleanResult").innerHTML = `<section class="clean-progress clean-progress--notice" role="status">
+          <h2>Nothing was deleted</h2>
+          <p>${esc(message)}</p>
+          <p>To proceed, select “lift first-run safety cap” above and press Clean again. The server will re-check every item before any deletion.</p>
+        </section>`;
+        $("#status").textContent = "Clean not started — safety cap";
+        return;
+      }
       throw new Error(errData.error ?? `${res.status} /api/clean`);
     }
     // The server streams progress lines (ndjson); read them as they land.
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
-    let summary = null;
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
+      if (!done) buf += decoder.decode(value, { stream: true });
+      else buf += decoder.decode();
       const lines = buf.split("\n");
       buf = lines.pop();
       for (const line of lines) {
         if (!line.trim()) continue;
-        const msg = JSON.parse(line);
-        if (msg.type === "progress")
-          $("#status").textContent = `Cleaning… ${msg.done}/${msg.total}: ${msg.label}`;
-        else if (msg.type === "summary") summary = msg;
-        else if (msg.type === "fatal") throw new Error(msg.error);
+        const event = JSON.parse(line);
+        updateCleanEvent(event);
       }
+      if (done) break;
     }
-    if (!summary) throw new Error("Clean stopped before a summary was received");
-    const parts = [
-      `<b>Clean finished:</b> ${summary.deleted} deleted, ${summary.skipped.length} skipped, ${summary.failed.length} failed, ${summary.rejected.length} not confirmed by server re-check.`,
-    ];
-    for (const s of summary.skipped)
-      parts.push(`<p class="warn">skipped: ${esc(s.action.label)} — ${esc(s.reason ?? s.error ?? "")}</p>`);
-    for (const f of summary.failed)
-      parts.push(`<p class="err">failed: ${esc(f.action.label)} — ${esc(f.error ?? "")}</p>`);
-    for (const r of summary.rejected)
-      parts.push(`<p class="warn">not re-confirmed: ${esc(r.label ?? r.id)}</p>`);
-    parts.push(`<button id="rescanAfter">Rescan to refresh</button>`);
-    $("#cleanResult").innerHTML = parts.join("");
-    $("#rescanAfter").addEventListener("click", () => loadScan().catch(showErr));
-    $("#status").textContent = "Clean done — rescan to see the new state";
+    if (buf.trim()) updateCleanEvent(JSON.parse(buf));
+    if (activeClean.running) {
+      activeClean.running = false;
+      activeClean.error = "The clean stream ended before a final summary was received. Completed GitHub operations cannot be undone.";
+      activeClean.message = "Review the completed unit results; no later units will be started.";
+      renderActiveClean();
+      $("#status").textContent = "Clean stream ended — review results and rescan";
+    }
+  } catch (err) {
+    if (activeClean) {
+      activeClean.running = false;
+      activeClean.error = err.message;
+      renderActiveClean();
+    }
+    throw err;
   } finally {
-    $("#cleanBtn").disabled = false;
+    setCleanBusy(false);
+    activeClean = activeClean?.running ? activeClean : null;
   }
+}
+
+function setCleanBusy(busy) {
+  const cleanButton = $("#cleanBtn");
+  if (cleanButton) cleanButton.disabled = busy;
+  for (const control of document.querySelectorAll(
+    "#rescan, #rescanAfter, #liftCap, #confirmEach, [data-cat], [data-n]",
+  ))
+    control.disabled = busy;
 }
 
 function showErr(err) {

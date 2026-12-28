@@ -76,15 +76,19 @@ async function post(base, body) {
   const text = await res.text();
   let summary = null;
   let fatal = null;
+  let fatalEvent = null;
   const progress = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     const msg = JSON.parse(line);
     if (msg.type === "summary") summary = msg;
     else if (msg.type === "progress") progress.push(msg);
-    else if (msg.type === "fatal") fatal = msg.error;
+    else if (msg.type === "fatal") {
+      fatal = msg.error;
+      fatalEvent = msg;
+    }
   }
-  return { status: 200, data: summary, progress, fatal };
+  return { status: 200, data: summary, progress, fatal, fatalEvent };
 }
 
 async function beginClean(base, body, { signal } = {}) {
@@ -310,6 +314,9 @@ test("confirm-each waits for the matching unit confirmation before deleting", as
 
     const accepted = await control(base, prompt.jobId, "confirm", prompt.unitId);
     assert.equal(accepted.status, 200);
+    const deleting = await stream.nextEvent();
+    assert.equal(deleting.type, "phase");
+    assert.equal(deleting.phase, "deleting");
     const progress = await stream.nextEvent();
     assert.equal(progress.type, "progress");
     const summary = await stream.nextEvent();
@@ -434,6 +441,7 @@ test("pause requested during recheck takes effect before the first unit", async 
     assert.equal(client.calls.length, 0);
     assert.equal((await control(base, phase.jobId, "resume")).status, 200);
     assert.equal((await stream.nextEvent()).type, "resumed");
+    assert.equal((await stream.nextEvent()).phase, "deleting");
     assert.equal((await stream.nextEvent()).type, "progress");
     const summary = await stream.nextEvent();
     assert.equal(summary.type, "summary");
@@ -455,6 +463,7 @@ test("pause holds before the next unit and resume continues the same session", a
     const phase = await stream.nextEvent();
     const jobId = phase.jobId;
     assert.equal((await stream.nextEvent()).phase, "ready");
+    assert.equal((await stream.nextEvent()).phase, "deleting");
     const first = await stream.nextEvent();
     assert.equal(first.type, "progress");
     assert.equal(first.done, 1);
@@ -473,6 +482,7 @@ test("pause holds before the next unit and resume continues the same session", a
     const resumedControl = await control(base, jobId, "resume");
     assert.equal(resumedControl.status, 200);
     assert.equal((await stream.nextEvent()).type, "resumed");
+    assert.equal((await stream.nextEvent()).phase, "deleting");
     const second = await stream.nextEvent();
     assert.equal(second.type, "progress");
     assert.equal(second.done, 2);
@@ -507,6 +517,7 @@ test("stop during an in-flight release finishes its tag unit but starts no later
     });
     const phase = await stream.nextEvent();
     await stream.nextEvent(); // ready
+    assert.equal((await stream.nextEvent()).phase, "deleting");
     await releaseStarted;
     const stop = await control(base, phase.jobId, "stop");
     assert.equal(stop.status, 200);
@@ -545,6 +556,7 @@ test("stream disconnect requests stop before any later unit begins", async () =>
     }, { signal: controller.signal });
     await stream.nextEvent(); // phase
     await stream.nextEvent(); // ready
+    assert.equal((await stream.nextEvent()).phase, "deleting");
     const first = await stream.nextEvent();
     assert.equal(first.type, "progress");
     controller.abort();
@@ -683,6 +695,21 @@ test("serves the shared selection module used by the dashboard", async () => {
     assert.equal(stylesheet.status, 200);
     assert.match(stylesheet.headers.get("content-type"), /text\/css/);
     assert.match(await stylesheet.text(), /\.cleanup-summary/);
+
+    const progressModule = await fetch(`${base}/clean-progress.js`);
+    assert.equal(progressModule.status, 200);
+    assert.match(await progressModule.text(), /export function renderCleanProgress/);
+
+    const app = await fetch(`${base}/app.js`);
+    assert.equal(app.status, 200);
+    const appSource = await app.text();
+    assert.match(appSource, /confirmEach/);
+    assert.match(appSource, /\/api\/clean\/control/);
+    assert.match(appSource, /JSON\.stringify\(\{ actions, liftCap, confirmEach \}\)/);
+    assert.match(appSource, /jobId: activeClean\.jobId/);
+    assert.match(appSource, /\.\.\.\(unitId \? \{ unitId \} : \{\}\)/);
+    assert.match(appSource, /Nothing was deleted/);
+    assert.match(appSource, /lift first-run safety cap/);
   } finally {
     server.close();
     server.closeAllConnections?.();
@@ -697,6 +724,7 @@ test("audit log failure is surfaced and prevents any GitHub delete", async () =>
   });
   const result = await post(base, { actions: [rel(1, "t1")] });
   assert.match(result.fatal ?? "", /audit log failed/i);
+  assert.equal(result.fatalEvent.mayHavePartialUnit, true);
   assert.equal(client.calls.length, 0);
   server.close();
   server.closeAllConnections?.();

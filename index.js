@@ -108,6 +108,7 @@ function makeCleanSession(jobId, res, confirmEach) {
   let paused = false;
   let stopRequested = false;
   let finished = false;
+  let unitStarted = false;
   let decision = null;
   let resume = null;
   let stopMessage = "Stop requested; waiting for the current safe unit to finish.";
@@ -130,7 +131,16 @@ function makeCleanSession(jobId, res, confirmEach) {
   const authorizeUnit = async (unit, index, total) => {
     if (stopRequested) return "stop";
     if (!(await waitUntilResumed())) return "stop";
-    if (!confirmEach) return "confirm";
+    if (!confirmEach) {
+      unitStarted = true;
+      write({
+        type: "phase",
+        phase: "deleting",
+        label: unit.label,
+        message: `Starting safe unit ${index} of ${total}: ${unit.label}. A request may now be in progress; completed GitHub operations cannot be undone.`,
+      });
+      return "confirm";
+    }
 
     const choice = await new Promise((resolve) => {
       decision = { unitId: unit.id, resolve };
@@ -148,6 +158,13 @@ function makeCleanSession(jobId, res, confirmEach) {
     decision = null;
     if (choice !== "confirm") return choice;
     if (!(await waitUntilResumed())) return "stop";
+    unitStarted = true;
+    write({
+      type: "phase",
+      phase: "deleting",
+      label: unit.label,
+      message: `Starting safe unit ${index} of ${total}: ${unit.label}. A request may now be in progress; completed GitHub operations cannot be undone.`,
+    });
     return "confirm";
   };
 
@@ -161,6 +178,9 @@ function makeCleanSession(jobId, res, confirmEach) {
     },
     get finished() {
       return finished;
+    },
+    get unitStarted() {
+      return unitStarted;
     },
     markFinished() {
       finished = true;
@@ -283,6 +303,14 @@ export function makeServer({
           res,
           200,
           fs.readFileSync(path.join(ROOT, "public", "summary-view.js")),
+          MIME[".js"],
+        );
+      }
+      if (req.method === "GET" && pathname === "/clean-progress.js") {
+        return send(
+          res,
+          200,
+          fs.readFileSync(path.join(ROOT, "public", "clean-progress.js")),
           MIME[".js"],
         );
       }
@@ -472,6 +500,7 @@ export function makeServer({
             session.write({
               type: "fatal",
               error: `Clean halted before any further safe unit: ${err.message}`,
+              mayHavePartialUnit: session.unitStarted,
             });
           }
         } finally {

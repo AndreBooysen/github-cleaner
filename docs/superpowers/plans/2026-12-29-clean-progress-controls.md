@@ -62,7 +62,7 @@
 
 **Interfaces:**
 - `POST /api/clean` accepts the current `{ actions, liftCap }` plus optional boolean `confirmEach`, then streams NDJSON events:
-  - `{ type: "phase", jobId, phase: "rechecking"|"ready", message, totalUnits? }`
+  - `{ type: "phase", jobId, phase: "rechecking"|"ready"|"deleting", message, label?, totalUnits? }`
   - `{ type: "confirmation", jobId, unitId, index, total, kind, repo, label, itemLabels }`
   - `{ type: "progress", jobId, done, total, label, outcomes }`
   - `{ type: "paused"|"stopping", jobId, message }`
@@ -93,11 +93,11 @@
 - The dashboard sends `confirmEach` in the clean request. It posts control commands to `/api/clean/control` using the active `jobId` and `unitId`.
 - Progress uses safe-unit counts and bounded percentages; labels are escaped.
 
-- [ ] **Step 1: Write failing renderer tests** for preflight copy that explicitly says no deletes yet; bounded progress; escaped labels; confirmation buttons with safe-unit details; paused/resume state; stopped and final summaries with per-unit failures.
-- [ ] **Step 2: Run** `node --test tests/clean-progress.test.js`; expect failure because the renderer is absent.
-- [ ] **Step 3: Implement** the pure renderer in `public/clean-progress.js`.
-- [ ] **Step 4: Write failing dashboard/API integration checks** for the opt-in “Confirm each cleanup unit” setting being sent, command buttons targeting the active session, and the module route being served.
-- [ ] **Step 5: Implement** event handling in `public/app.js` and responsive progress/confirmation styling in `public/style.css`. Keep per-unit confirmation unchecked by default and scoped to the current Clean attempt. On a cap rejection, show that no deletion occurred; checking the lift-cap checkbox should make the next step clear.
-- [ ] **Step 6: Run** syntax checks and the full local suite: `node --check index.js`, `node --check public/app.js`, `node --check public/clean-progress.js`, and `node --test tests/*.test.js`; expect all tests PASS.
-- [ ] **Step 7: Verify** `/clean-progress.js` is served and the active local server can serve the updated app assets. Do not start a live clean or call a real GitHub delete.
-- [ ] **Step 8: Commit** as `feat: show clean progress and per-unit controls`.
+- [x] **Step 1: Write failing renderer tests** for preflight copy that explicitly says no deletes yet; bounded progress; escaped labels; confirmation buttons with safe-unit details; paused/resume state; stopped and final summaries with per-unit failures.
+- [x] **Step 2: Run** `node --test tests/clean-progress.test.js`; expect failure because the renderer is absent.
+- [x] **Step 3: Implement** the pure renderer in `public/clean-progress.js`.
+- [x] **Step 4: Write failing dashboard/API integration checks** for the opt-in “Confirm each cleanup unit” setting being sent, command buttons targeting the active session, and the module route being served.
+- [x] **Step 5: Implement** event handling in `public/app.js` and responsive progress/confirmation styling in `public/style.css`. Keep per-unit confirmation unchecked by default and scoped to the current Clean attempt. On a cap rejection, show that no deletion occurred; checking the lift-cap checkbox should make the next step clear.
+- [x] **Step 6: Run** syntax checks and the full local suite: `node --check index.js`, `node --check public/app.js`, `node --check public/clean-progress.js`, and `node --test tests/*.test.js`; expect all tests PASS.
+- [x] **Step 7: Verify** `/clean-progress.js` is served and the active local server can serve the updated app assets. Do not start a live clean or call a real GitHub delete.
+- [x] **Step 8: Commit** as `feat: show clean progress and per-unit controls`.

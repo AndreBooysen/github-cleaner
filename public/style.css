@@ -343,3 +343,228 @@ input[type="number"] {
     white-space: nowrap;
   }
 }
+
+/* Live cleanup: the blue rail distinguishes observed progress from the
+   green/red plan markers above, while amber is reserved for pending control. */
+.clean-options {
+  align-items: flex-start;
+  padding-top: 2px;
+}
+
+.clean-options > label {
+  color: #c9d1d9;
+  font-weight: 600;
+}
+
+.clean-progress {
+  margin: 14px 0 2px;
+  padding: 16px 18px;
+  border: 1px solid #344456;
+  border-left: 3px solid #58a6ff;
+  border-radius: 8px;
+  background: #111923;
+}
+
+.clean-progress--finished {
+  border-left-color: var(--green);
+}
+
+.clean-progress--notice {
+  border-left-color: #d29922;
+}
+
+.clean-progress__heading,
+.clean-progress__result-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.clean-progress__heading h2 {
+  margin: 2px 0 0;
+  font-size: 17px;
+}
+
+.clean-progress__eyebrow {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.clean-progress__count {
+  color: #c9d1d9;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.clean-progress__message {
+  margin: 10px 0;
+}
+
+.clean-progress__track {
+  position: relative;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: #26313e;
+}
+
+.clean-progress__track > span {
+  display: block;
+  height: 100%;
+  min-width: 0;
+  border-radius: inherit;
+  background: #58a6ff;
+  transition: width 180ms ease-out;
+}
+
+.clean-progress__track.clean-progress__indeterminate > span {
+  width: 34% !important;
+  animation: clean-progress-scan 1.25s ease-in-out infinite alternate;
+}
+
+@keyframes clean-progress-scan {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(190%);
+  }
+}
+
+.clean-progress__current {
+  margin: 9px 0 0;
+  color: #c9d1d9;
+}
+
+.clean-progress__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.clean-progress__actions .danger {
+  border-color: #753b3b;
+  color: #ffb4ad;
+}
+
+.clean-progress__actions .danger:hover:not(:disabled) {
+  background: #3a2024;
+}
+
+.clean-progress__confirmation {
+  display: grid;
+  gap: 5px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid #6b542b;
+  border-radius: 6px;
+  background: #211d14;
+}
+
+.clean-progress__confirmation > strong {
+  overflow-wrap: anywhere;
+}
+
+.clean-progress__confirmation ul,
+.clean-progress__outcomes,
+.clean-progress__not-started ul {
+  margin: 5px 0 0;
+  padding-left: 20px;
+}
+
+.clean-progress__confirmation li,
+.clean-progress__outcomes li,
+.clean-progress__not-started li {
+  margin: 3px 0;
+  overflow-wrap: anywhere;
+}
+
+.clean-progress__status {
+  display: inline-block;
+  min-width: 72px;
+  margin-right: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: capitalize;
+}
+
+.clean-progress__status--deleted {
+  color: var(--green);
+}
+
+.clean-progress__status--failed,
+.clean-progress__status--partial {
+  color: #ff7b72;
+}
+
+.clean-progress__status--skipped,
+.clean-progress__status--not-attempted {
+  color: #d29922;
+}
+
+.clean-progress__summary {
+  color: #c9d1d9;
+  font-variant-numeric: tabular-nums;
+}
+
+.clean-progress__results {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-color: #303d4b;
+  background: #141d27;
+}
+
+.clean-progress__results ol {
+  margin: 9px 0 0;
+  padding-left: 22px;
+}
+
+.clean-progress__result {
+  padding: 8px 0;
+  border-bottom: 1px solid #26313e;
+}
+
+.clean-progress__result:last-child {
+  border-bottom: 0;
+}
+
+.clean-progress__not-started {
+  margin-top: 10px;
+  color: #d29922;
+}
+
+.clean-progress__error {
+  color: #ff7b72;
+}
+
+.clean-progress button:focus-visible {
+  outline: 2px solid #79c0ff;
+  outline-offset: 2px;
+}
+
+@media (max-width: 680px) {
+  .clean-progress {
+    padding: 13px;
+  }
+
+  .clean-progress__heading,
+  .clean-progress__result-head {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 3px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clean-progress__track > span {
+    transition: none;
+  }
+
+  .clean-progress__track.clean-progress__indeterminate > span {
+    width: 100% !important;
+    animation: none;
+    transform: none;
+  }
+}

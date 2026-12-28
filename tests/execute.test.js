@@ -151,6 +151,25 @@ test("skipping a safe unit makes no GitHub calls and records the skip", async ()
   assert.equal(summary.unitResults[0].status, "skipped");
 });
 
+test("a unit whose only delete is already gone is summarized as skipped", async () => {
+  const c = fakeClient({
+    "/repos/u/repo/actions/caches/9": { status: 404, msg: "not found" },
+  });
+  const unit = {
+    id: "unit-1",
+    kind: "cache",
+    repo: "u/repo",
+    label: "cache-key",
+    actions: [{ kind: "cache", repo: "u/repo", id: 9, label: "cache-key" }],
+  };
+  const summary = await executeCleanUnits(c, [unit], {
+    ...OPTS,
+    authorizeUnit: async () => "confirm",
+  });
+  assert.equal(summary.skipped.length, 1);
+  assert.equal(summary.unitResults[0].status, "skipped");
+});
+
 test("stop authorization prevents all later units from starting", async () => {
   const c = fakeClient();
   let authorized = 0;
