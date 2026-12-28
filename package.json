@@ -1,0 +1,13 @@
+{
+  "name": "github-cleaner",
+  "version": "0.1.0",
+  "description": "Local dashboard to see and clean up old GitHub releases, packages, workflow runs, artifacts and caches",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
