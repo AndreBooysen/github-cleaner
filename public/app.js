@@ -271,16 +271,13 @@ function artifactsBlock(repo) {
     ? `${del.length} to delete · ${humanBytes(bytes)}`
     : "none to delete";
 
-  const groups = [];
-  const byRun = new Map();
+  const groupsMap = new Map();
   for (const a of arts) {
     const key = a.runId ?? `orphan-${a.id}`;
-    if (!byRun.has(key)) {
-      byRun.set(key, []);
-      groups.push({ key, items: [] });
-    }
-    byRun.get(key).push(a);
+    if (!groupsMap.has(key)) groupsMap.set(key, { key, items: [] });
+    groupsMap.get(key).items.push(a);
   }
+  const groups = [...groupsMap.values()];
   const rows = groups
     .map((g) => {
       const a0 = g.items[0];
