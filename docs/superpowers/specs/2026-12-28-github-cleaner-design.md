@@ -27,7 +27,11 @@ UI.
 
 ## Non-goals
 
-- No organization accounts — personal account only (revisit if asked).
+- Personal account plus every GitHub organization the user belongs to.
+  Org repos are only scanned where the user has admin permission (others
+  are skipped with a note, since deletes would be rejected). Org packages
+  are scanned per org. Org repos using SAML SSO require the token to be
+  SSO-authorized for that org.
 - No scheduled/automatic cleaning — the app only acts when Andre runs it
   and presses Clean.
 - No repo deletion, branch cleanup, or other destructive operations
@@ -56,7 +60,7 @@ UI.
 |---|---|
 | Releases | Keep latest N, delete older; deleting a release also deletes its git tag ref (skipping tags still referenced by kept releases; drafts have no tag) |
 | Packages | Keep latest N versions, delete older |
-| Artifacts | Keep latest N, delete rest |
+| Artifacts | Keep the artifacts of the latest N workflow runs, delete whole sets (a run's artifacts are one set and are never split) |
 | Workflow runs | Keep latest N **per workflow name**, delete rest (logs go with them) |
 | Caches | Delete all — nothing to "keep", they are rebuildable |
 

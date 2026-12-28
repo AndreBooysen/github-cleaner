@@ -127,10 +127,60 @@ function itemTable(list, columns) {
     .join("")}</table>`;
 }
 
+/** Group artifacts by the workflow run that produced them. Artifacts from
+ *  one run form a set and are kept or deleted together, whole set. */
+function groupArtifacts(artifacts, keepN) {
+  const groups = new Map();
+  for (const a of artifacts) {
+    const key = a.runId ?? `orphan-${a.id}`;
+    if (!groups.has(key))
+      groups.set(key, {
+        runId: key,
+        runName: a.runName,
+        runBranch: a.runBranch,
+        runCreatedAt: a.runCreatedAt,
+        items: [],
+      });
+    groups.get(key).items.push(a);
+  }
+  const arr = [...groups.values()];
+  arr.forEach((g, gi) => {
+    g.delete = gi >= keepN;
+    for (const item of g.items) item.delete = g.delete;
+  });
+  return arr;
+}
+
+function artifactsBlock(repo) {
+  const groups = groupArtifacts(repo.artifacts, keepN);
+  const del = repo.artifacts.filter((a) => a.delete);
+  const bytes = del.reduce((n, a) => n + (a.sizeBytes ?? 0), 0);
+  const stats = del.length
+    ? `${del.length} to delete · ${humanBytes(bytes)}`
+    : "none to delete";
+  const rows = groups
+    .map(
+      (g) =>
+        `<tr><td colspan="3"><b>Run:</b> ${esc(g.runName ?? `#${g.runId}`)}
+          <span class="muted">— ${esc(g.runBranch ?? "?")} · ${age(g.runCreatedAt)} · ${g.items.length} file(s)</span></td>
+          <td><span class="tag ${g.delete ? "del" : "keep"}">${g.delete ? "delete" : "keep"}</span></td></tr>` +
+        g.items
+          .map(
+            (a) =>
+              `<tr class="art"><td style="padding-left:24px">${esc(a.name)}${
+                a.expired ? ' <span class="warn">expired</span>' : ""
+              }</td><td>${humanBytes(a.sizeBytes)}</td><td>${age(a.createdAt)}</td><td></td></tr>`,
+          )
+          .join(""),
+    )
+    .join("");
+  return `<h4 style="margin:10px 0 0">Artifacts <span class="muted">— grouped by workflow run (whole sets are kept or deleted) · ${stats} · counts against 500 MB</span></h4>
+    ${repo.artifacts.length ? `<table><tr><th>Artifact</th><th>Size</th><th>Age</th><th>Plan</th></tr>${rows}</table>` : `<p class="muted" style="margin:4px 0">Empty ✓</p>`}`;
+}
+
 function repoSection(repo) {
   const releases = mark(repo.releases);
   const runs = mark(repo.workflowRuns);
-  const artifacts = mark(repo.artifacts);
   const caches = repo.caches.map((c) => ({ ...c, delete: true }));
 
   const relBytes = repo.releases.reduce((n, r) => n + r.assetBytes, 0);
@@ -156,16 +206,14 @@ function repoSection(repo) {
     <h4 style="margin:10px 0 0">Workflow runs <span class="muted">— ${countStats(runs)}</span></h4>
     ${itemTable(runs, [
       ["Workflow", (r) => esc(r.name)],
+      ["File", (r) => `<span class="muted">${esc((r.path ?? "").split("/").pop())}</span>`],
+      ["Branch / tag", (r) => esc(r.headBranch ?? "—")],
       ["Event", (r) => esc(r.event)],
       ["Result", (r) => esc(r.conclusion ?? "—")],
       ["Age", (r) => age(r.createdAt)],
     ])}
-    <h4 style="margin:10px 0 0">Artifacts <span class="muted">— ${countStats(artifacts)} (counts against 500 MB)</span></h4>
-    ${itemTable(artifacts, [
-      ["Name", (a) => esc(a.name) + (a.expired ? ' <span class="warn">expired</span>' : "")],
-      ["Size", (a) => humanBytes(a.sizeBytes)],
-      ["Age", (a) => age(a.createdAt)],
-    ])}
+    <h4 style="margin:10px 0 0">Artifacts</h4>
+    ${artifactsBlock(repo)}
     <h4 style="margin:10px 0 0">Caches <span class="muted">— delete all (${caches.length}) · ${humanBytes(cacheBytes)}</span></h4>
     ${itemTable(caches, [
       ["Key", (c) => `<code>${esc(c.key)}</code>`],

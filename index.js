@@ -9,8 +9,22 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 7777;
 const TOKEN_FILE = path.join(ROOT, ".token");
 
+function loadEnvFile() {
+  const file = path.join(ROOT, ".env");
+  if (!fs.existsSync(file)) return {};
+  const out = {};
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && m[1] !== "" && m[2] !== "")
+      out[m[1]] = m[2].replace(/^["']|["']$/g, "");
+  }
+  return out;
+}
+
+const envFile = loadEnvFile();
 let token =
   process.env.GITHUB_CLEANER_TOKEN ||
+  envFile.GITHUB_CLEANER_TOKEN ||
   (fs.existsSync(TOKEN_FILE) ? fs.readFileSync(TOKEN_FILE, "utf8").trim() : "");
 
 const MIME = {
