@@ -1,3 +1,5 @@
+import { markData, buildActions } from "./selection.js";
+
 let settings = {
   releases: { on: true, n: 3 },
   packages: { on: true, n: 3 },
@@ -40,104 +42,6 @@ async function api(path, opts) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? `${res.status} ${path}`);
   return data;
-}
-
-/* ---------- marking (what the rules select) ---------- */
-
-function mark(list, s) {
-  if (!s.on) return list.map((x) => ({ ...x, delete: false }));
-  return list.map((x, i) => ({ ...x, delete: i >= s.n }));
-}
-
-function markRuns(runs, s) {
-  if (!s.on) return runs.map((r) => ({ ...r, delete: false }));
-  const seen = new Map();
-  return runs.map((r) => {
-    const name = r.name ?? "unknown";
-    const idx = seen.get(name) ?? 0;
-    seen.set(name, idx + 1);
-    return { ...r, delete: idx >= s.n };
-  });
-}
-
-function markArtifacts(artifacts, s) {
-  const groups = [];
-  const byRun = new Map();
-  for (const a of artifacts) {
-    const key = a.runId ?? `orphan-${a.id}`;
-    if (!byRun.has(key)) {
-      byRun.set(key, []);
-      groups.push(key);
-    }
-    byRun.get(key).push(a);
-  }
-  const delSets = s.on ? new Set(groups.slice(s.n)) : new Set();
-  return artifacts.map((a) => ({
-    ...a,
-    delete: delSets.has(a.runId ?? `orphan-${a.id}`),
-  }));
-}
-
-/* ---------- action list for the server ---------- */
-
-function buildActions(data) {
-  const actions = [];
-  for (const acct of data.accounts) {
-    for (const p of acct.packages)
-      for (const v of p.versions)
-        if (v.delete)
-          actions.push({
-            kind: "package",
-            type: p.type,
-            name: p.name,
-            org: p.org ?? null,
-            versionId: v.id,
-            label: `${p.name}@${v.version ?? v.name ?? v.id}`,
-            n: settings.packages.n,
-          });
-    for (const repo of acct.repos) {
-      const keptTags = new Set(
-        repo.releases.filter((r) => !r.delete).map((r) => r.tag),
-      );
-      for (const r of repo.releases)
-        if (r.delete)
-          actions.push({
-            kind: "release",
-            repo: repo.fullName,
-            id: r.id,
-            tag: r.draft || keptTags.has(r.tag) ? null : r.tag,
-            label: r.name || r.tag || String(r.id),
-            n: settings.releases.n,
-          });
-      for (const a of repo.artifacts)
-        if (a.delete)
-          actions.push({
-            kind: "artifact",
-            repo: repo.fullName,
-            id: a.id,
-            label: a.name ?? String(a.id),
-            n: settings.artifacts.n,
-          });
-      for (const r of repo.workflowRuns)
-        if (r.delete)
-          actions.push({
-            kind: "run",
-            repo: repo.fullName,
-            id: r.id,
-            label: `${r.name ?? "unknown"} #${r.id}`,
-            n: settings.runs.n,
-          });
-      for (const c of repo.caches)
-        if (c.delete)
-          actions.push({
-            kind: "cache",
-            repo: repo.fullName,
-            id: c.id,
-            label: c.key ?? String(c.id),
-          });
-    }
-  }
-  return actions;
 }
 
 /* ---------- auth ---------- */
@@ -218,7 +122,7 @@ function headerHTML(data) {
 }
 
 function cleanPanelHTML(data) {
-  const selected = buildActions(data).length;
+  const selected = buildActions(data, settings).length;
   const cat = (key, label, extra = "") =>
     `<label><input type="checkbox" data-cat="${key}" ${settings[key].on ? "checked" : ""}> ${label}
       ${extra ? `keep <input type="number" data-n="${key}" min="1" value="${settings[key].n}" style="width:3.5em">` : ""}</label>`;
@@ -264,7 +168,7 @@ function itemTable(list, columns) {
 }
 
 function artifactsBlock(repo) {
-  const arts = markArtifacts(repo.artifacts, settings.artifacts);
+  const arts = repo.artifacts;
   const del = arts.filter((a) => a.delete);
   const bytes = del.reduce((n, a) => n + (a.sizeBytes ?? 0), 0);
   const stats = del.length
@@ -299,9 +203,9 @@ function artifactsBlock(repo) {
 }
 
 function repoSection(repo) {
-  const releases = mark(repo.releases, settings.releases);
-  const runs = markRuns(repo.workflowRuns, settings.runs);
-  const caches = repo.caches.map((c) => ({ ...c, delete: settings.caches.on }));
+  const releases = repo.releases;
+  const runs = repo.workflowRuns;
+  const caches = repo.caches;
 
   const relBytes = repo.releases.reduce((n, r) => n + r.assetBytes, 0);
   const artBytes = repo.artifacts.reduce((n, a) => n + (a.sizeBytes ?? 0), 0);
@@ -329,7 +233,7 @@ function repoSection(repo) {
       ["File", (r) => `<span class="muted">${esc((r.path ?? "").split("/").pop())}</span>`],
       ["Branch / tag", (r) => esc(r.headBranch ?? "—")],
       ["Event", (r) => esc(r.event)],
-      ["Result", (r) => esc(r.conclusion ?? "—")],
+      ["Result", (r) => esc(r.conclusion ?? r.status ?? "—")],
       ["Age", (r) => age(r.createdAt)],
     ])}
     <h4 style="margin:10px 0 0">Artifacts</h4>
@@ -349,7 +253,7 @@ function packagesSection(packages) {
   return `<details open><summary>Packages <span class="muted">— ${packages.length} packages, ${total} versions (count against 500 MB when private)</span></summary>
     ${packages
       .map((p) => {
-        const versions = mark(p.versions, settings.packages);
+        const versions = p.versions;
         return `<p style="margin:10px 0 2px"><b>${esc(p.name)}</b>
           <span class="muted">· ${esc(p.type)} · ${esc(p.visibility)} — ${countStats(versions)}</span></p>
           ${itemTable(versions, [
@@ -379,12 +283,13 @@ function accountSection(acct) {
 }
 
 function render(data) {
+  const view = markData(data, settings);
   $("#content").innerHTML =
-    headerHTML(data) +
-    cleanPanelHTML(data) +
+    headerHTML(view) +
+    cleanPanelHTML(view) +
     `<div class="grid"><button id="rescan">Rescan</button></div>` +
-    data.accounts.map(accountSection).join("") +
-    (data.errors?.length
+    view.accounts.map(accountSection).join("") +
+    (view.errors?.length
       ? `<div class="card"><b>Scan errors</b>${data.errors
           .map((e) => `<p class="err">${esc(JSON.stringify(e))}</p>`)
           .join("")}</div>`
@@ -401,13 +306,13 @@ function render(data) {
       render(data);
     });
   $("#rescan").addEventListener("click", () => loadScan().catch(showErr));
-  $("#cleanBtn").addEventListener("click", () => clean(data).catch(showErr));
+  $("#cleanBtn").addEventListener("click", () => clean(view).catch(showErr));
 }
 
 /* ---------- clean ---------- */
 
 async function clean(data) {
-  const actions = buildActions(data);
+  const actions = buildActions(data, settings);
   if (!actions.length) return;
   const cats = Object.entries(settings)
     .filter(([, s]) => s.on)
@@ -449,8 +354,10 @@ async function clean(data) {
         if (msg.type === "progress")
           $("#status").textContent = `Cleaning… ${msg.done}/${msg.total}: ${msg.label}`;
         else if (msg.type === "summary") summary = msg;
+        else if (msg.type === "fatal") throw new Error(msg.error);
       }
     }
+    if (!summary) throw new Error("Clean stopped before a summary was received");
     const parts = [
       `<b>Clean finished:</b> ${summary.deleted} deleted, ${summary.skipped.length} skipped, ${summary.failed.length} failed, ${summary.rejected.length} not confirmed by server re-check.`,
     ];

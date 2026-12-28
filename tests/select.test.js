@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { selectDeletions } from "../lib/clean.js";
+import { selectDeletions, validateActions } from "../lib/clean.js";
 
 function mkScan({ releases = [], runs = [], artifacts = [], caches = [], packages = [] } = {}) {
   return {
@@ -51,6 +51,17 @@ test("never selects a tag referenced by a kept release", () => {
   assert.equal(actions[0].tag, null, "tag shared with kept release must not be deleted");
 });
 
+test("ranks published releases by published date, not old draft creation date", () => {
+  const scan = mkScan({
+    releases: [
+      { id: 3, tag: "v3", createdAt: "2025-01-03T00:00:00Z", publishedAt: "2025-01-03T00:00:00Z" },
+      { id: 2, tag: "v2", createdAt: "2025-01-02T00:00:00Z", publishedAt: "2025-12-01T00:00:00Z" },
+      { id: 1, tag: "v1", createdAt: "2025-01-01T00:00:00Z", publishedAt: "2025-01-01T00:00:00Z" },
+    ],
+  });
+  assert.deepEqual(selectDeletions(scan, { releases: 1 }).map((a) => a.id), [3, 1]);
+});
+
 test("keeps latest N workflow runs per workflow name", () => {
   const scan = mkScan({
     runs: [
@@ -68,6 +79,36 @@ test("keeps latest N workflow runs per workflow name", () => {
   assert.deepEqual(
     actions.map((a) => [a.kind, a.id]).sort(),
     [["run", 1], ["run", 5]],
+  );
+});
+
+test("keeps N separately for workflows with duplicate display names", () => {
+  const scan = mkScan({
+    runs: [
+      { id: 4, name: "Build", workflowId: 10, path: ".github/workflows/a.yml" },
+      { id: 3, name: "Build", workflowId: 10, path: ".github/workflows/a.yml" },
+      { id: 2, name: "Build", workflowId: 20, path: ".github/workflows/b.yml" },
+      { id: 1, name: "Build", workflowId: 20, path: ".github/workflows/b.yml" },
+    ],
+  });
+  assert.deepEqual(
+    selectDeletions(scan, { runs: 1 }).map((a) => a.id).sort(),
+    [1, 3],
+  );
+});
+
+test("never selects an in-progress workflow run for deletion", () => {
+  const scan = mkScan({
+    runs: [
+      { id: 4, name: "CI", workflowId: 7, status: "completed" },
+      { id: 3, name: "CI", workflowId: 7, status: "completed" },
+      { id: 2, name: "CI", workflowId: 7, status: "in_progress" },
+      { id: 1, name: "CI", workflowId: 7, status: "completed" },
+    ],
+  });
+  assert.deepEqual(
+    selectDeletions(scan, { runs: 1 }).map((a) => a.id),
+    [3, 1],
   );
 });
 
@@ -132,4 +173,17 @@ test("two deleted releases sharing one tag both carry it (executor dedupes)", ()
   });
   const actions = selectDeletions(scan, { releases: 1 });
   assert.deepEqual(actions.map((a) => a.tag), ["dup", "dup"]);
+});
+
+test("duplicate client confirmations produce one server action", () => {
+  const serverActions = [
+    { kind: "release", repo: "u/repo", id: 1, tag: "v1", label: "v1" },
+  ];
+  const { ok, rejected } = validateActions(
+    [serverActions[0], { ...serverActions[0], tag: "forged" }],
+    serverActions,
+  );
+  assert.equal(ok.length, 1);
+  assert.equal(ok[0].tag, "v1");
+  assert.equal(rejected.length, 0);
 });

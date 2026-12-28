@@ -80,7 +80,23 @@ function deriveOptions(actions) {
 function sameOriginOk(req) {
   const origin = req.headers.origin;
   if (!origin) return true; // non-browser clients (curl, tests)
-  return /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin);
+  try {
+    const parsed = new URL(origin);
+    const host = String(req.headers.host ?? "").toLowerCase();
+    return (
+      parsed.protocol === "http:" &&
+      ["127.0.0.1", "localhost"].includes(parsed.hostname) &&
+      parsed.host.toLowerCase() === host
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isJsonRequest(req) {
+  return /^\s*application\/json(?:\s*;|$)/i.test(
+    req.headers["content-type"] ?? "",
+  );
 }
 
 function send(res, status, body, type = "application/json") {
@@ -134,6 +150,14 @@ export function makeServer({
           MIME[".js"],
         );
       }
+      if (req.method === "GET" && pathname === "/selection.js") {
+        return send(
+          res,
+          200,
+          fs.readFileSync(path.join(ROOT, "public", "selection.js")),
+          MIME[".js"],
+        );
+      }
 
       if (req.method === "GET" && pathname === "/api/me") {
         const t = getToken();
@@ -151,6 +175,10 @@ export function makeServer({
       }
 
       if (req.method === "POST" && pathname === "/api/token") {
+        if (!isJsonRequest(req) || !sameOriginOk(req))
+          return sendJSON(res, 403, {
+            error: "Token updates require a same-origin JSON request",
+          });
         const body = JSON.parse((await readBody(req)) || "{}");
         const candidate = String(body.token ?? "").trim();
         if (!candidate) return sendJSON(res, 400, { error: "Missing token" });
@@ -178,7 +206,7 @@ export function makeServer({
       if (req.method === "POST" && pathname === "/api/clean") {
         // CSRF gate: browsers may send "simple" cross-site POSTs without a
         // preflight; require JSON content-type and a same-origin Origin.
-        if (!/application\/json/i.test(req.headers["content-type"] ?? ""))
+        if (!isJsonRequest(req))
           return sendJSON(res, 403, { error: "Content-Type must be application/json" });
         if (!sameOriginOk(req))
           return sendJSON(res, 403, { error: "Cross-origin posts are not allowed" });
@@ -220,24 +248,29 @@ export function makeServer({
             auditDir,
             `deleted-${new Date().toISOString().slice(0, 10)}.jsonl`,
           );
-          const audit = (entry) => {
-            try {
-              fs.appendFileSync(auditPath, JSON.stringify(entry) + "\n");
-            } catch (err) {
-              console.error("audit log write failed:", err.message);
-            }
-          };
+          const audit = (entry) =>
+            fs.appendFileSync(auditPath, JSON.stringify(entry) + "\n");
 
           res.writeHead(200, {
             "Content-Type": "application/x-ndjson",
             "Cache-Control": "no-store",
           });
           const write = (obj) => res.write(JSON.stringify(obj) + "\n");
-          const summary = await executeClean(clientFactory(t), ok, {
-            log: audit,
-            onProgress: (done, total, action) =>
-              write({ type: "progress", done, total, label: action.label }),
-          });
+          let summary;
+          try {
+            summary = await executeClean(clientFactory(t), ok, {
+              log: audit,
+              onProgress: (done, total, action) =>
+                write({ type: "progress", done, total, label: action.label }),
+            });
+          } catch (err) {
+            write({
+              type: "fatal",
+              error: `Clean halted; audit logging failed or the connection closed: ${err.message}`,
+            });
+            res.end();
+            return;
+          }
           write({
             type: "summary",
             ...summary,

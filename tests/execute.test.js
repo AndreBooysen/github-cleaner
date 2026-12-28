@@ -99,6 +99,36 @@ test("log callback receives one audit entry per outcome", async () => {
   });
   const entries = [];
   await executeClean(c, [rel(1, "v1"), rel(2, "v2")], { ...OPTS, log: (e) => entries.push(e) });
-  assert.equal(entries.length, 3); // release 1, tag v1, release 2
-  assert.deepEqual(entries.map((e) => e.status), ["deleted", "deleted", "failed"]);
+  assert.deepEqual(entries.map((e) => e.status), [
+    "starting", "deleted", "starting", "deleted", "starting", "failed",
+  ]);
+});
+
+test("audit failure before a delete stops the clean before any GitHub call", async () => {
+  const c = fakeClient();
+  await assert.rejects(
+    executeClean(c, [rel(1, "v1"), rel(2, "v2")], {
+      ...OPTS,
+      log() {
+        throw new Error("disk full");
+      },
+    }),
+    /audit log/i,
+  );
+  assert.equal(c.calls.length, 0);
+});
+
+test("audit failure after a delete stops later actions", async () => {
+  const c = fakeClient();
+  let logCalls = 0;
+  await assert.rejects(
+    executeClean(c, [rel(1, "v1"), rel(2, "v2")], {
+      ...OPTS,
+      log() {
+        if (++logCalls === 2) throw new Error("disk full");
+      },
+    }),
+    /audit log/i,
+  );
+  assert.deepEqual(c.calls, ["DELETE /repos/u/repo/releases/1"]);
 });

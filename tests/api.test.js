@@ -1,9 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after } from "node:test";
 
 process.env.GITHUB_CLEANER_NO_LISTEN = "1";
 const { makeServer } = await import("../index.js");
+const TEST_AUDIT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "github-cleaner-api-test-"));
+after(() => fs.rmSync(TEST_AUDIT_DIR, { recursive: true, force: true }));
 
 function err(status, msg = "") {
   const e = new Error(`GitHub ${status}: ${msg}`);
@@ -51,6 +57,7 @@ async function startServer(deps = {}) {
     getToken: () => "test-token",
     scan: async () => CANNED_SCAN,
     clientFactory: () => deps.client ?? stubClient(),
+    auditDir: TEST_AUDIT_DIR,
     ...deps,
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -68,14 +75,16 @@ async function post(base, body) {
   if (!res.ok) return { status: res.status, data: await res.json() };
   const text = await res.text();
   let summary = null;
+  let fatal = null;
   const progress = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     const msg = JSON.parse(line);
     if (msg.type === "summary") summary = msg;
     else if (msg.type === "progress") progress.push(msg);
+    else if (msg.type === "fatal") fatal = msg.error;
   }
-  return { status: 200, data: summary, progress };
+  return { status: 200, data: summary, progress, fatal };
 }
 
 function rawRequest(base, path, { method = "POST", headers = {}, body } = {}) {
@@ -213,6 +222,40 @@ test("same-origin posts are accepted", async () => {
   server.closeAllConnections?.();
 });
 
+test("clean rejects a different localhost origin/port", async () => {
+  const { server, base } = await startServer();
+  try {
+    const r = await rawRequest(base, "/api/clean", {
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://localhost:3000",
+      },
+      body: JSON.stringify({ actions: [] }),
+    });
+    assert.equal(r.status, 403);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});
+
+test("token endpoint rejects cross-origin posts before validating the token", async () => {
+  const { server, base } = await startServer();
+  try {
+    const r = await rawRequest(base, "/api/token", {
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({ token: "not-a-real-token" }),
+    });
+    assert.equal(r.status, 403);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});
+
 test("concurrent cleans are blocked with 409", async () => {
   const slowClient = {
     calls: [],
@@ -229,5 +272,30 @@ test("concurrent cleans are blocked with 409", async () => {
   const done = await first;
   assert.equal(done.status, 200);
   server.close()
+  server.closeAllConnections?.();
+});
+
+test("serves the shared selection module used by the dashboard", async () => {
+  const { server, base } = await startServer();
+  try {
+    const response = await fetch(`${base}/selection.js`);
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /export function markData/);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});
+
+test("audit log failure is surfaced and prevents any GitHub delete", async () => {
+  const client = stubClient();
+  const { server, base } = await startServer({
+    client,
+    auditDir: path.join(TEST_AUDIT_DIR, "missing-directory"),
+  });
+  const result = await post(base, { actions: [rel(1, "t1")] });
+  assert.match(result.fatal ?? "", /audit log failed/i);
+  assert.equal(client.calls.length, 0);
+  server.close();
   server.closeAllConnections?.();
 });

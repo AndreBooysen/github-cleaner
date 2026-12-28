@@ -61,12 +61,13 @@ UI.
 | Releases | Keep latest N, delete older; deleting a release also deletes its git tag ref (skipping tags still referenced by kept releases; drafts have no tag) |
 | Packages | Keep latest N versions, delete older |
 | Artifacts | Keep the artifacts of the latest N workflow runs, delete whole sets (a run's artifacts are one set and are never split) |
-| Workflow runs | Keep latest N **per workflow name**, delete rest (logs go with them) |
+| Workflow runs | Keep latest N per workflow file/ID, delete older completed runs (logs go with them); never select active runs |
 | Caches | Delete all — nothing to "keep", they are rebuildable |
 
-Latest = most recent by creation date reported by the API.
-Workflow runs are grouped by workflow name, so every workflow keeps at
-least its N most recent runs.
+Releases rank by publication date, falling back to creation date for drafts.
+Workflow runs are grouped by workflow ID (falling back to workflow file path,
+then display name), so similarly named workflows do not share a keep count.
+Queued and active runs are never selected for deletion.
 N is configurable per category in the UI (default 3); Andre sometimes
 lowers it to 1 or 2 for a clean.
 
@@ -81,9 +82,10 @@ lowers it to 1 or 2 for a clean.
 - Confirmation before executing (button is already the confirmation; no
   hidden auto-clean).
 - Audit log file `deleted-YYYY-MM-DD.jsonl` records every item deleted
-  and every error.
-- Partial failures do not stop the whole clean; summary reports what
-  failed and why.
+  and every error. An intent entry is written before each delete; if audit
+  logging fails, no new delete starts and the clean halts.
+- GitHub operation failures are recorded per item and do not stop the rest
+  of the clean; audit failures do stop it.
 
 ## How it gets built (decisions)
 
