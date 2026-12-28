@@ -93,6 +93,7 @@ function buildActions(data) {
             org: p.org ?? null,
             versionId: v.id,
             label: `${p.name}@${v.version ?? v.name ?? v.id}`,
+            n: settings.packages.n,
           });
     for (const repo of acct.repos) {
       const keptTags = new Set(
@@ -106,6 +107,7 @@ function buildActions(data) {
             id: r.id,
             tag: r.draft || keptTags.has(r.tag) ? null : r.tag,
             label: r.name || r.tag || String(r.id),
+            n: settings.releases.n,
           });
       for (const a of repo.artifacts)
         if (a.delete)
@@ -114,6 +116,7 @@ function buildActions(data) {
             repo: repo.fullName,
             id: a.id,
             label: a.name ?? String(a.id),
+            n: settings.artifacts.n,
           });
       for (const r of repo.workflowRuns)
         if (r.delete)
@@ -122,6 +125,7 @@ function buildActions(data) {
             repo: repo.fullName,
             id: r.id,
             label: `${r.name ?? "unknown"} #${r.id}`,
+            n: settings.runs.n,
           });
       for (const c of repo.caches)
         if (c.delete)
@@ -134,16 +138,6 @@ function buildActions(data) {
     }
   }
   return actions;
-}
-
-function ruleOptions() {
-  return {
-    releases: settings.releases.on ? settings.releases.n : 0,
-    packages: settings.packages.on ? settings.packages.n : 0,
-    artifacts: settings.artifacts.on ? settings.artifacts.n : 0,
-    runs: settings.runs.on ? settings.runs.n : 0,
-    caches: settings.caches.on,
-  };
 }
 
 /* ---------- auth ---------- */
@@ -432,11 +426,34 @@ async function clean(data) {
   $("#cleanBtn").disabled = true;
   $("#status").textContent = `Cleaning ${actions.length} item(s)…`;
   try {
-    const summary = await api("/api/clean", {
+    const res = await fetch("/api/clean", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ actions, options: ruleOptions(), liftCap }),
+      body: JSON.stringify({ actions, liftCap }),
     });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error ?? `${res.status} /api/clean`);
+    }
+    // The server streams progress lines (ndjson); read them as they land.
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let summary = null;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.type === "progress")
+          $("#status").textContent = `Cleaning… ${msg.done}/${msg.total}: ${msg.label}`;
+        else if (msg.type === "summary") summary = msg;
+      }
+    }
     const parts = [
       `<b>Clean finished:</b> ${summary.deleted} deleted, ${summary.skipped.length} skipped, ${summary.failed.length} failed, ${summary.rejected.length} not confirmed by server re-check.`,
     ];

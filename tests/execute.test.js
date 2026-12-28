@@ -83,6 +83,16 @@ test("duplicate tag refs are deleted only once", async () => {
   assert.equal(c.calls.filter((x) => x.includes("tags/dup")).length, 1);
 });
 
+test("tag delete is retried on 429 and then succeeds", async () => {
+  const c = fakeClient({
+    "/repos/u/repo/git/refs/tags/v1": (n) => (n === 1 ? { status: 429, msg: "rate limit" } : null),
+  });
+  const s = await executeClean(c, [rel(1, "v1")], OPTS);
+  assert.equal(s.deleted, 1);
+  assert.equal(s.failed.length, 0);
+  assert.equal(c.calls.filter((x) => x.includes("tags/v1")).length, 2);
+});
+
 test("log callback receives one audit entry per outcome", async () => {
   const c = fakeClient({
     "/repos/u/repo/releases/2": { status: 422, msg: "boom" },

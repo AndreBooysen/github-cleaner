@@ -36,10 +36,17 @@ const MIME = {
 };
 
 const KINDS = new Set(["release", "run", "artifact", "cache", "package"]);
+const KIND_TO_CAT = { release: "releases", package: "packages", artifact: "artifacts", run: "runs" };
 
 function validateActionShape(a) {
   if (!a || typeof a !== "object") return "not an object";
   if (!KINDS.has(a.kind)) return `unknown kind "${a.kind}"`;
+  if (a.kind !== "cache") {
+    // The keep-N that produced this selection travels with every action so
+    // the server can re-select without trusting a client options blob.
+    if (!Number.isInteger(a.n) || a.n < 1)
+      return "n (keep-count) must be an integer >= 1";
+  }
   if (a.kind === "package") {
     if (!Number.isInteger(a.versionId)) return "versionId must be an integer";
     if (typeof a.type !== "string" || typeof a.name !== "string")
@@ -49,6 +56,31 @@ function validateActionShape(a) {
   if (!Number.isInteger(a.id)) return "id must be an integer";
   if (typeof a.repo !== "string") return "repo required";
   return null;
+}
+
+/** Derive the selection options from the action list itself (plan Task 3:
+ *  "the options implied by the action list"), never from a client blob. */
+function deriveOptions(actions) {
+  const ns = {};
+  const options = { releases: 0, packages: 0, artifacts: 0, runs: 0, caches: false };
+  for (const a of actions) {
+    if (a.kind === "cache") {
+      options.caches = true;
+      continue;
+    }
+    const cat = KIND_TO_CAT[a.kind];
+    if (ns[cat] == null) ns[cat] = a.n;
+    else if (ns[cat] !== a.n)
+      return { error: `Inconsistent keep-N for ${cat}: ${ns[cat]} vs ${a.n}` };
+  }
+  for (const cat of Object.keys(ns)) options[cat] = ns[cat];
+  return { options };
+}
+
+function sameOriginOk(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // non-browser clients (curl, tests)
+  return /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin);
 }
 
 function send(res, status, body, type = "application/json") {
@@ -79,8 +111,11 @@ export function makeServer({
   cap = 25,
   auditDir = ROOT,
 } = {}) {
-  return http.createServer(async (req, res) => {
+  let cleanRunning = false;
+  const server = http.createServer(async (req, res) => {
     const { pathname } = new URL(req.url, "http://127.0.0.1");
+    // A lifted-cap clean of 2000 actions can run for many minutes.
+    server.requestTimeout = 0;
 
     try {
       if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
@@ -141,6 +176,13 @@ export function makeServer({
       }
 
       if (req.method === "POST" && pathname === "/api/clean") {
+        // CSRF gate: browsers may send "simple" cross-site POSTs without a
+        // preflight; require JSON content-type and a same-origin Origin.
+        if (!/application\/json/i.test(req.headers["content-type"] ?? ""))
+          return sendJSON(res, 403, { error: "Content-Type must be application/json" });
+        if (!sameOriginOk(req))
+          return sendJSON(res, 403, { error: "Cross-origin posts are not allowed" });
+
         const t = getToken();
         if (!t) return sendJSON(res, 401, { error: "No token configured" });
         const body = JSON.parse((await readBody(req)) || "{}");
@@ -160,34 +202,58 @@ export function makeServer({
               error: `Invalid action ${JSON.stringify(a).slice(0, 120)} — ${bad}`,
             });
         }
+        const derived = deriveOptions(actions);
+        if (derived.error) return sendJSON(res, 400, { error: derived.error });
 
-        // Double-key rule: independently re-scan and re-select with the
-        // client's options; execute only actions both sides agree on.
-        const scanData = await scan(clientFactory(t));
-        const serverActions = selectDeletions(scanData, body.options ?? {});
-        const { ok, rejected } = validateActions(actions, serverActions);
+        if (cleanRunning)
+          return sendJSON(res, 409, { error: "A clean is already running — wait for it to finish" });
+        cleanRunning = true;
+        try {
+          // Double-key rule: independently re-scan and re-select from the
+          // options implied by the action list; execute only actions both
+          // sides agree on — using the server's fresh action objects.
+          const scanData = await scan(clientFactory(t));
+          const serverActions = selectDeletions(scanData, derived.options);
+          const { ok, rejected } = validateActions(actions, serverActions);
 
-        const auditPath = path.join(
-          auditDir,
-          `deleted-${new Date().toISOString().slice(0, 10)}.jsonl`,
-        );
-        const audit = (entry) => {
-          try {
-            fs.appendFileSync(auditPath, JSON.stringify(entry) + "\n");
-          } catch {}
-        };
+          const auditPath = path.join(
+            auditDir,
+            `deleted-${new Date().toISOString().slice(0, 10)}.jsonl`,
+          );
+          const audit = (entry) => {
+            try {
+              fs.appendFileSync(auditPath, JSON.stringify(entry) + "\n");
+            } catch (err) {
+              console.error("audit log write failed:", err.message);
+            }
+          };
 
-        const summary = await executeClean(clientFactory(t), ok, { log: audit });
-        return sendJSON(res, 200, {
-          ...summary,
-          rejected: rejected.map((a) => ({
-            kind: a.kind,
-            repo: a.repo ?? a.org ?? null,
-            id: a.id ?? a.versionId,
-            label: a.label,
-            reason: "not confirmed by server re-check",
-          })),
-        });
+          res.writeHead(200, {
+            "Content-Type": "application/x-ndjson",
+            "Cache-Control": "no-store",
+          });
+          const write = (obj) => res.write(JSON.stringify(obj) + "\n");
+          const summary = await executeClean(clientFactory(t), ok, {
+            log: audit,
+            onProgress: (done, total, action) =>
+              write({ type: "progress", done, total, label: action.label }),
+          });
+          write({
+            type: "summary",
+            ...summary,
+            rejected: rejected.map((a) => ({
+              kind: a.kind,
+              repo: a.repo ?? a.org ?? null,
+              id: a.id ?? a.versionId,
+              label: a.label,
+              reason: "not confirmed by server re-check",
+            })),
+          });
+          res.end();
+          return;
+        } finally {
+          cleanRunning = false;
+        }
       }
 
       sendJSON(res, 404, { error: "Not found" });
@@ -195,6 +261,7 @@ export function makeServer({
       sendJSON(res, 500, { error: err.message });
     }
   });
+  return server;
 }
 
 if (!process.env.GITHUB_CLEANER_NO_LISTEN) {

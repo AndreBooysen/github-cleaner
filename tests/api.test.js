@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 
 process.env.GITHUB_CLEANER_NO_LISTEN = "1";
 const { makeServer } = await import("../index.js");
@@ -57,75 +58,176 @@ async function startServer(deps = {}) {
   return { server, base: `http://127.0.0.1:${port}` };
 }
 
+/** Parse the ndjson progress stream; resolve the summary line. */
 async function post(base, body) {
   const res = await fetch(`${base}/api/clean`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  return { status: res.status, data: await res.json() };
+  if (!res.ok) return { status: res.status, data: await res.json() };
+  const text = await res.text();
+  let summary = null;
+  const progress = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "summary") summary = msg;
+    else if (msg.type === "progress") progress.push(msg);
+  }
+  return { status: 200, data: summary, progress };
 }
 
-const opts = { releases: 3 };
+function rawRequest(base, path, { method = "POST", headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(new URL(path, base), { method, headers }, (res) => {
+      let data = "";
+      res.on("data", (c) => (data += c));
+      res.on("end", () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+const rel = (id, tag, n = 3) => ({
+  kind: "release",
+  repo: "u/repo",
+  id,
+  tag,
+  label: `v${id}`,
+  n,
+});
 
 test("confirmed action matching fresh server selection is executed", async () => {
   const client = stubClient();
   const { server, base } = await startServer({ client });
-  const { status, data } = await post(base, {
-    actions: [{ kind: "release", repo: "u/repo", id: 1, tag: "t1", label: "v1" }],
-    options: opts,
+  const { status, data, progress } = await post(base, {
+    actions: [rel(1, "t1")],
   });
   assert.equal(status, 200);
   assert.equal(data.deleted, 1);
+  assert.ok(progress.length > 0, "progress events streamed");
   assert.ok(client.calls.includes("DELETE /repos/u/repo/releases/1"));
   assert.ok(client.calls.includes("DELETE /repos/u/repo/git/refs/tags/t1"));
-  server.close();
+  server.close()
+  server.closeAllConnections?.();
+});
+
+test("stale client tag is never used — the server's fresh tag is", async () => {
+  const client = stubClient();
+  const { server, base } = await startServer({ client });
+  const { status, data } = await post(base, { actions: [rel(1, "evil")] });
+  assert.equal(status, 200);
+  assert.equal(data.deleted, 1);
+  assert.ok(!client.calls.some((c) => c.includes("tags/evil")), "client tag payload must never be executed");
+  assert.ok(client.calls.some((c) => c.includes("tags/t1")), "fresh server tag is used");
+  server.close()
+  server.closeAllConnections?.();
 });
 
 test("action not confirmed by server re-check is skipped, not executed", async () => {
   const client = stubClient();
   const { server, base } = await startServer({ client });
-  const { status, data } = await post(base, {
-    actions: [
-      { kind: "release", repo: "u/repo", id: 1, tag: "t1", label: "v1" },
-      { kind: "release", repo: "u/repo", id: 2, tag: "t2", label: "v2" },
-    ],
-    options: opts,
-  });
+  const { status, data } = await post(base, { actions: [rel(1, "t1"), rel(2, "t2")] });
   assert.equal(status, 200);
   assert.equal(data.deleted, 1);
   assert.equal(data.rejected.length, 1);
   assert.equal(data.rejected[0].id, 2);
   assert.match(data.rejected[0].reason, /not confirmed by server re-check/);
   assert.ok(!client.calls.some((c) => c.includes("releases/2")));
-  server.close();
+  server.close()
+  server.closeAllConnections?.();
 });
 
 test("unknown kind is rejected with 400", async () => {
   const { server, base } = await startServer();
   const { status } = await post(base, {
-    actions: [{ kind: "branch", repo: "u/repo", id: 1 }],
-    options: opts,
+    actions: [{ kind: "branch", repo: "u/repo", id: 1, n: 3 }],
   });
   assert.equal(status, 400);
-  server.close();
+  server.close()
+  server.closeAllConnections?.();
+});
+
+test("inconsistent per-category keep-N is rejected with 400", async () => {
+  const { server, base } = await startServer();
+  const { status } = await post(base, {
+    actions: [rel(1, "t1", 3), rel(2, "t2", 1)],
+  });
+  assert.equal(status, 400);
+  server.close()
+  server.closeAllConnections?.();
 });
 
 test("first-run cap blocks large batches unless lifted", async () => {
   const { server, base } = await startServer({ cap: 1 });
-  const action = { kind: "release", repo: "u/repo", id: 1, tag: "t1", label: "v1" };
-  const blocked = await post(base, { actions: [action, { ...action, id: 2 }], options: opts });
+  const blocked = await post(base, { actions: [rel(1, "t1"), rel(2, "t2")] });
   assert.equal(blocked.status, 400);
   assert.match(blocked.data.error, /first-run safety cap/i);
 
   const client = stubClient();
   const { server: s2, base: b2 } = await startServer({ cap: 1, client });
   const allowed = await post(b2, {
-    actions: [action, { ...action, id: 2 }],
-    options: opts,
+    actions: [rel(1, "t1"), rel(2, "t2")],
     liftCap: true,
   });
   assert.equal(allowed.status, 200);
-  server.close();
-  s2.close();
+  server.close()
+  server.closeAllConnections?.();
+  s2.close()
+  server.closeAllConnections?.();
+});
+
+test("clean rejects non-JSON content type (CSRF simple request)", async () => {
+  const { server, base } = await startServer();
+  const r = await rawRequest(base, "/api/clean", {
+    headers: { "Content-Type": "text/plain" },
+    body: JSON.stringify({ actions: [] }),
+  });
+  assert.equal(r.status, 403);
+  server.close()
+  server.closeAllConnections?.();
+});
+
+test("clean rejects cross-origin posts", async () => {
+  const { server, base } = await startServer();
+  const r = await rawRequest(base, "/api/clean", {
+    headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+    body: JSON.stringify({ actions: [] }),
+  });
+  assert.equal(r.status, 403);
+  server.close()
+  server.closeAllConnections?.();
+});
+
+test("same-origin posts are accepted", async () => {
+  const { server, base } = await startServer();
+  const r = await rawRequest(base, "/api/clean", {
+    headers: { "Content-Type": "application/json", Origin: base },
+    body: JSON.stringify({ actions: [] }),
+  });
+  assert.notEqual(r.status, 403);
+  server.close()
+  server.closeAllConnections?.();
+});
+
+test("concurrent cleans are blocked with 409", async () => {
+  const slowClient = {
+    calls: [],
+    async request(path, { method = "GET" } = {}) {
+      if (method === "DELETE") await new Promise((r) => setTimeout(r, 60));
+      this.calls.push(`${method} ${path}`);
+    },
+  };
+  const { server, base } = await startServer({ client: slowClient });
+  const first = post(base, { actions: [rel(1, "t1")] });
+  await new Promise((r) => setTimeout(r, 15));
+  const second = await post(base, { actions: [] });
+  assert.equal(second.status, 409);
+  const done = await first;
+  assert.equal(done.status, 200);
+  server.close()
+  server.closeAllConnections?.();
 });
