@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { selectDeletions, validateActions } from "../lib/clean.js";
+import {
+  groupActionsIntoUnits,
+  selectDeletions,
+  validateActions,
+} from "../lib/clean.js";
 
 function mkScan({ releases = [], runs = [], artifacts = [], caches = [], packages = [] } = {}) {
   return {
@@ -153,6 +157,10 @@ test("keeps whole artifact sets of latest N runs, never splits a set", () => {
   });
   const actions = selectDeletions(scan, { artifacts: 2 });
   assert.deepEqual(actions.map((a) => a.id), [8, 7, 6], "oldest run's whole set goes");
+  assert.deepEqual(
+    actions.map((action) => [action.runId, action.runName]),
+    [[80, "r1"], [80, "r1"], [80, "r1"]],
+  );
 });
 
 test("zero/false disables a category", () => {
@@ -186,4 +194,53 @@ test("duplicate client confirmations produce one server action", () => {
   assert.equal(ok.length, 1);
   assert.equal(ok[0].tag, "v1");
   assert.equal(rejected.length, 0);
+});
+
+test("groups cleanup actions into release, artifact-set, and single-item units", () => {
+  const actions = [
+    { kind: "release", repo: "u/repo", id: 8, tag: "v8", label: "v8" },
+    { kind: "artifact", repo: "u/repo", id: 71, runId: 7, label: "logs.zip" },
+    { kind: "artifact", repo: "u/repo", id: 72, runId: 7, label: "coverage.zip" },
+    { kind: "artifact", repo: "u/repo", id: 61, runId: 6, label: "old.zip" },
+    { kind: "artifact", repo: "u/repo", id: 50, runId: null, label: "orphan-a.zip" },
+    { kind: "artifact", repo: "u/repo", id: 51, runId: null, label: "orphan-b.zip" },
+    { kind: "package", org: null, type: "npm", name: "pkg", versionId: 2, label: "pkg@2" },
+    { kind: "run", repo: "u/repo", id: 4, label: "CI #4" },
+    { kind: "cache", repo: "u/repo", id: 3, label: "cache-key" },
+  ];
+
+  const units = groupActionsIntoUnits(actions);
+  assert.deepEqual(
+    units.map((unit) => [unit.kind, unit.actions.map((action) => action.id ?? action.versionId)]),
+    [
+      ["release", [8]],
+      ["artifact-set", [71, 72]],
+      ["artifact-set", [61]],
+      ["artifact-set", [50]],
+      ["artifact-set", [51]],
+      ["package", [2]],
+      ["run", [4]],
+      ["cache", [3]],
+    ],
+  );
+  assert.equal(units[0].actions[0].tag, "v8", "release carries its tag operation as one unit");
+  assert.equal(units[1].repo, "u/repo");
+  assert.match(units[1].label, /2 artifacts/i);
+  assert.equal(new Set(units.map((unit) => unit.id)).size, units.length);
+});
+
+test("groups releases sharing one deletable tag into a single confirmation unit", () => {
+  const units = groupActionsIntoUnits([
+    { kind: "release", repo: "u/repo", id: 2, tag: "shared", label: "v2" },
+    { kind: "release", repo: "u/repo", id: 1, tag: "shared", label: "v1" },
+    { kind: "release", repo: "u/repo", id: 0, tag: "other", label: "v0" },
+  ]);
+  assert.deepEqual(
+    units.map((unit) => [unit.kind, unit.actions.map((action) => action.id)]),
+    [
+      ["release-set", [2, 1]],
+      ["release", [0]],
+    ],
+  );
+  assert.match(units[0].label, /2 releases sharing tag shared/i);
 });

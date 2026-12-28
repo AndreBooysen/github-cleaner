@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { executeClean } from "../lib/execute.js";
+import { executeClean, executeCleanUnits } from "../lib/execute.js";
 
 const OPTS = { minDelay: 0, retryDelays: [0, 0] };
 
@@ -131,4 +131,129 @@ test("audit failure after a delete stops later actions", async () => {
     /audit log/i,
   );
   assert.deepEqual(c.calls, ["DELETE /repos/u/repo/releases/1"]);
+});
+
+test("skipping a safe unit makes no GitHub calls and records the skip", async () => {
+  const c = fakeClient();
+  const unit = {
+    id: "unit-1",
+    kind: "cache",
+    repo: "u/repo",
+    label: "cache-key",
+    actions: [{ kind: "cache", repo: "u/repo", id: 8, label: "cache-key" }],
+  };
+  const summary = await executeCleanUnits(c, [unit], {
+    ...OPTS,
+    authorizeUnit: async () => "skip",
+  });
+  assert.deepEqual(c.calls, []);
+  assert.equal(summary.skipped.length, 1);
+  assert.equal(summary.unitResults[0].status, "skipped");
+});
+
+test("stop authorization prevents all later units from starting", async () => {
+  const c = fakeClient();
+  let authorized = 0;
+  const units = [1, 2, 3].map((id) => ({
+    id: `unit-${id}`,
+    kind: "cache",
+    repo: "u/repo",
+    label: `cache-${id}`,
+    actions: [{ kind: "cache", repo: "u/repo", id, label: `cache-${id}` }],
+  }));
+  const summary = await executeCleanUnits(c, units, {
+    ...OPTS,
+    authorizeUnit: async () => (++authorized === 1 ? "confirm" : "stop"),
+  });
+  assert.deepEqual(c.calls, ["DELETE /repos/u/repo/actions/caches/1"]);
+  assert.equal(authorized, 2);
+  assert.equal(summary.stopped, true);
+  assert.equal(summary.unitResults.length, 1);
+});
+
+test("release and tag both finish before the safe unit reports progress", async () => {
+  const c = fakeClient();
+  const progress = [];
+  await executeCleanUnits(
+    c,
+    [{
+      id: "unit-1",
+      kind: "release",
+      repo: "u/repo",
+      label: "v1",
+      actions: [rel(1, "v1")],
+    }],
+    {
+      ...OPTS,
+      authorizeUnit: async () => "confirm",
+      onProgress: (done, total, unit, outcomes) =>
+        progress.push({ done, total, unit, outcomes, calls: [...c.calls] }),
+    },
+  );
+  assert.deepEqual(c.calls, [
+    "DELETE /repos/u/repo/releases/1",
+    "DELETE /repos/u/repo/git/refs/tags/v1",
+  ]);
+  assert.equal(progress.length, 1);
+  assert.deepEqual(progress[0].calls, c.calls);
+});
+
+test("shared release tag is deleted only after every release in the unit succeeds", async () => {
+  const c = fakeClient({
+    "/repos/u/repo/releases/1": { status: 422, msg: "release remains" },
+  });
+  const summary = await executeCleanUnits(
+    c,
+    [{
+      id: "unit-1",
+      kind: "release-set",
+      repo: "u/repo",
+      label: "2 releases sharing tag shared",
+      actions: [rel(2, "shared"), rel(1, "shared")],
+    }],
+    { ...OPTS, authorizeUnit: async () => "confirm" },
+  );
+  assert.deepEqual(c.calls, [
+    "DELETE /repos/u/repo/releases/2",
+    "DELETE /repos/u/repo/releases/1",
+  ]);
+  assert.equal(summary.failed.length, 1);
+  assert.equal(summary.unitResults[0].status, "partial");
+});
+
+test("an artifact set reports all per-file outcomes before advancing progress", async () => {
+  const c = fakeClient({
+    "/repos/u/repo/actions/artifacts/71": { status: 500, msg: "temporary failure" },
+  });
+  let progressSnapshot;
+  const summary = await executeCleanUnits(
+    c,
+    [{
+      id: "unit-1",
+      kind: "artifact-set",
+      repo: "u/repo",
+      label: "run #7 — 2 artifacts",
+      actions: [
+        { kind: "artifact", repo: "u/repo", id: 71, label: "logs.zip" },
+        { kind: "artifact", repo: "u/repo", id: 72, label: "coverage.zip" },
+      ],
+    }],
+    {
+      ...OPTS,
+      authorizeUnit: async () => "confirm",
+      onProgress: (done, total, unit, outcomes) => {
+        progressSnapshot = { done, total, unit, outcomes, calls: [...c.calls] };
+      },
+    },
+  );
+  assert.deepEqual(c.calls, [
+    "DELETE /repos/u/repo/actions/artifacts/71",
+    "DELETE /repos/u/repo/actions/artifacts/72",
+  ]);
+  assert.equal(summary.failed.length, 1);
+  assert.deepEqual(
+    progressSnapshot.outcomes.map((outcome) => outcome.status),
+    ["failed", "deleted"],
+  );
+  assert.equal(progressSnapshot.calls.length, 2);
 });
