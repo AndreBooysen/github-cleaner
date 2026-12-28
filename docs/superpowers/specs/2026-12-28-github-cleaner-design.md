@@ -18,8 +18,8 @@ UI.
 - Scan shows counts, sizes and ages for every category, per repo.
 - Storage usage against the free-plan 500 MB allowance is visible.
 - One rule drives what gets selected for deletion: keep the latest N per
-  category per repo. N is a configurable option (default 3), adjustable
-  in the UI before every clean.
+  category (default 3), with N a configurable option per category,
+  adjustable in the UI before every clean.
 - No date-based rules at all.
 - Always show a dry-run preview; nothing is deleted until Clean is
   pressed.
@@ -54,21 +54,26 @@ UI.
 
 | Category | Rule |
 |---|---|
-| Releases | Keep latest N, delete older |
+| Releases | Keep latest N, delete older; deleting a release also deletes its git tag ref (skipping tags still referenced by kept releases; drafts have no tag) |
 | Packages | Keep latest N versions, delete older |
 | Artifacts | Keep latest N, delete rest |
-| Workflow runs | Keep latest N, delete rest (logs go with them) |
+| Workflow runs | Keep latest N **per workflow name**, delete rest (logs go with them) |
 | Caches | Delete all — nothing to "keep", they are rebuildable |
 
-Latest = most recent by creation/update date reported by the API.
-Per-repo for all categories.
+Latest = most recent by creation date reported by the API.
+Workflow runs are grouped by workflow name, so every workflow keeps at
+least its N most recent runs.
+N is configurable per category in the UI (default 3); Andre sometimes
+lowers it to 1 or 2 for a clean.
 
 ## Safety rails
 
 - Dry-run preview is always the default state; deletions happen only on
   explicit Clean.
+- Per-category checkboxes on the Clean panel, all on by default; a Clean
+  press only touches the categories left ticked.
 - The latest N items are locked/never selected; the UI shows them as
-  kept.
+  kept. Tags referenced by kept releases are never deleted.
 - Confirmation before executing (button is already the confirmation; no
   hidden auto-clean).
 - Audit log file `deleted-YYYY-MM-DD.jsonl` records every item deleted
