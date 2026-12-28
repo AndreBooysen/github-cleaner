@@ -142,6 +142,78 @@ export function buildActions(data, settings) {
   }
   return actions;
 }
+
+/** Summarize exactly the actions represented by the marked preview. */
+export function buildSummary(markedData, settings) {
+  const actions = buildActions(markedData, settings);
+  const categoryForKind = {
+    release: "releases",
+    package: "packages",
+    artifact: "artifacts",
+    run: "runs",
+    cache: "caches",
+  };
+  const counts = {
+    releases: 0,
+    packages: 0,
+    artifacts: 0,
+    runs: 0,
+    caches: 0,
+  };
+  for (const action of actions) counts[categoryForKind[action.kind]]++;
+
+  const artifactActions = new Set(
+    actions
+      .filter((action) => action.kind === "artifact")
+      .map((action) => `${action.repo}:${action.id}`),
+  );
+  let artifactBytesTotal = 0;
+  let artifactBytesSelected = 0;
+  const bytesByRepo = new Map();
+
+  for (const account of markedData.accounts ?? []) {
+    for (const repo of account.repos ?? []) {
+      for (const artifact of repo.artifacts ?? []) {
+        const rawSize = Number(artifact.sizeBytes);
+        const bytes = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0;
+        artifactBytesTotal += bytes;
+        if (artifactActions.has(`${repo.fullName}:${artifact.id}`)) {
+          artifactBytesSelected += bytes;
+          bytesByRepo.set(
+            repo.fullName,
+            (bytesByRepo.get(repo.fullName) ?? 0) + bytes,
+          );
+        }
+      }
+    }
+  }
+
+  const sortedRepos = [...bytesByRepo]
+    .map(([repo, bytes]) => ({ repo, bytes }))
+    .sort((a, b) => b.bytes - a.bytes || a.repo.localeCompare(b.repo));
+  const topRepos = sortedRepos.slice(0, 5);
+  const otherArtifactBytes = sortedRepos
+    .slice(5)
+    .reduce((total, row) => total + row.bytes, 0);
+
+  const packageListingIncomplete = (markedData.accounts ?? []).some((account) =>
+    (account.errors ?? []).some(
+      (error) =>
+        error.package ||
+        /packages?/i.test(error.message ?? ""),
+    ),
+  );
+
+  return {
+    candidateCount: actions.length,
+    categories: Object.entries(counts).map(([key, count]) => ({ key, count })),
+    artifactBytesTotal,
+    artifactBytesSelected,
+    artifactBytesByRepo: topRepos,
+    otherArtifactBytes,
+    packageListingIncomplete,
+  };
+}
 const ACTIVE_RUN_STATUSES = new Set([
   "queued",
   "in_progress",
