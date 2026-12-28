@@ -97,7 +97,7 @@ function headerHTML(data) {
   return `${bar}
     <div class="grid">
       <label>Keep latest <input type="number" id="keepN" min="1" value="${keepN}" style="width:4em"> per category</label>
-      <span class="muted">${data.repos.length} repos · ${data.packages.length} packages
+      <span class="muted">${data.accounts.reduce((n, a) => n + a.repos.length, 0)} repos · ${data.accounts.reduce((n, a) => n + a.packages.length, 0)} packages
       · token scopes: ${data.scopes?.join(", ") || "—"}</span>
     </div>`;
 }
@@ -241,13 +241,29 @@ function packagesSection(packages) {
   </details>`;
 }
 
+function accountSection(acct) {
+  const label = acct.org
+    ? `Organization — ${esc(acct.login)}`
+    : `Personal — ${esc(acct.login)}`;
+  const errs = acct.errors.length
+    ? acct.errors
+        .map(
+          (e) =>
+            `<p class="err">⚠ ${esc(e.kind ?? "")}${e.repo ? ` (${esc(e.repo)})` : ""}: ${esc(e.message)}</p>`,
+        )
+        .join("")
+    : "";
+  return `<h2 style="margin:20px 0 4px">${label}</h2>${errs}${packagesSection(
+    acct.packages,
+  )}${acct.repos.map(repoSection).join("")}`;
+}
+
 function render(data) {
   $("#content").innerHTML =
     headerHTML(data) +
     `<div class="grid"><button class="primary" id="rescan">Rescan</button>
      <span class="muted">Nothing is deleted yet — this pass only shows the state of everything.</span></div>` +
-    packagesSection(data.packages) +
-    data.repos.map(repoSection).join("") +
+    data.accounts.map(accountSection).join("") +
     (data.errors?.length
       ? `<div class="card"><b>Scan errors</b>${data.errors
           .map((e) => `<p class="err">${esc(JSON.stringify(e))}</p>`)
