@@ -136,7 +136,7 @@ export function makeServer({
       if (req.method === "GET" && pathname === "/api/scan") {
         const t = getToken();
         if (!t) return sendJSON(res, 401, { error: "No token configured" });
-        const data = await scan(t);
+        const data = await scan(clientFactory(t));
         return sendJSON(res, 200, data);
       }
 
@@ -163,7 +163,7 @@ export function makeServer({
 
         // Double-key rule: independently re-scan and re-select with the
         // client's options; execute only actions both sides agree on.
-        const scanData = await scan(t);
+        const scanData = await scan(clientFactory(t));
         const serverActions = selectDeletions(scanData, body.options ?? {});
         const { ok, rejected } = validateActions(actions, serverActions);
 
