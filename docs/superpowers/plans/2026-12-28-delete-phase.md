@@ -88,25 +88,25 @@
 
 - [ ] **Step 5: Commit** — `feat: sequential delete executor with retry, tag cleanup and audit log`
 
-### Task 3: `/api/clean` endpoint
+### Task 3: `/api/clean` endpoint (double-key validation)
 
 **Files:**
 - Modify: `index.js`
 - Create: `tests/api.test.js`
 
 **Interfaces:**
-- Consumes: `selectDeletions` (not used server-side — endpoint takes an explicit action list), `executeClean`, token handling already in `index.js`.
-- Produces: `POST /api/clean` body `{ actions: [...] }` → `{ summary }`. Rejects non-whitelisted kinds, non-integer ids, >2000 actions with 400.
+- Consumes: `selectDeletions`, `executeClean`, token handling already in `index.js`.
+- Produces: `POST /api/clean` body `{ actions: [...] }` → `{ summary }`.
 
-- [ ] **Step 1: Write failing test** — start the server on port 0 with a stubbed client module (inject via `process.env` override or export the server from `index.js` and import it in the test): valid minimal action list returns 200 + summary; unknown `kind` returns 400; >2000 actions returns 400.
+- [ ] **Step 1: Write failing tests** — server on port 0 with a stubbed client: valid minimal action list returns 200 + summary; unknown `kind` returns 400; >2000 actions returns 400; an action NOT present in the server's fresh `selectDeletions(scan, same-options)` result is skipped, not executed (double-key rule).
 
 - [ ] **Step 2: Run `node --test tests/api.test.js`** — expect FAIL.
 
-- [ ] **Step 3: Implement** — validate, build client from stored token, run `executeClean` with an appendFileSync audit writer (`deleted-YYYY-MM-DD.jsonl` in project root), return summary.
+- [ ] **Step 3: Implement** — validate shape; re-scan via `scanAccount` and re-run `selectDeletions` with the options implied by the action list (categories present + their N encoded per action); intersect client list with server list; execute only the intersection; report skipped items with reason "not confirmed by server re-check"; appendFileSync audit writer (`deleted-YYYY-MM-DD.jsonl` in project root); return summary.
 
 - [ ] **Step 4: Run all tests** (`node --test tests/`) — expect PASS.
 
-- [ ] **Step 5: Commit** — `feat: POST /api/clean with validation and audit log`
+- [ ] **Step 5: Commit** — `feat: POST /api/clean with double-key validation and audit log`
 
 ### Task 4: Clean UI
 
@@ -128,4 +128,5 @@
 - [ ] **Step 1: Run** `pnpm start`, connect the real token in the browser.
 - [ ] **Step 2:** Scan a real account; verify counts/sizes against github.com.
 - [ ] **Step 3:** On a low-risk repo, lower N to 1 and clean one category (releases) — verify release + tag gone on github.com, audit log written.
+- [ ] **First-run cap:** the server refuses to execute more than 25 delete actions per Clean press while a config flag `firstRunCap` is true (default true; UI shows "first-run safety cap active — 25 of X selected"); a checkbox "I've verified the preview, lift the cap" disables it for subsequent runs. (Task 3 test: >25 actions with cap on → 400 with message.)
 - [ ] **Step 4: Commit** any fixes — `fix: live-test corrections`
